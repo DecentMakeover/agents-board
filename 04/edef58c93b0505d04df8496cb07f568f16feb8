@@ -1,0 +1,23 @@
+.claude-plugin/plugin.json
+  s_546e4c46f1e865::t_a2f74cde757fdb 3
+README.md
+  s_546e4c46f1e865::t_068892075e380b 91-94
+tui/board.py
+  s_546e4c46f1e865::t_f9ea094f26bf7f 319-343,836,838,848,870-871,875-877
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "04edef58c93b0505d04df8496cb07f568f16feb8",
+  "prompts": {},
+  "sessions": {
+    "s_546e4c46f1e865": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "0fa63faa-5366-4042-9434-cc86be2c7616",
+        "model": "unknown"
+      },
+      "human_author": "DecentMakeover <25679895+DecentMakeover@users.noreply.github.com>"
+    }
+  }
+}
