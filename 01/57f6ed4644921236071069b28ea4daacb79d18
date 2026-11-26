@@ -1,0 +1,28 @@
+hooks/register.tsx
+  s_72457c89f66022::t_83423cb56cd00f 411-413
+  s_72457c89f66022::t_01e86a318189bd 345-390
+  s_72457c89f66022::t_19d3e0f7eb8d18 396
+README.md
+  s_72457c89f66022::t_612dfa5f78e4d5 22-29
+  s_72457c89f66022::t_d78ac0d61585eb 91
+tests/board.test.tsx
+  s_72457c89f66022::t_2d31ac226dd07c 118,154,184,197-245
+tui/board.py
+  s_72457c89f66022::t_8c79383e658c81 53-55,392-402,989,1040-1041,1253,1522,1533,1785
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "0157f6ed4644921236071069b28ea4daacb79d18",
+  "prompts": {},
+  "sessions": {
+    "s_72457c89f66022": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "005205af-de56-46f6-91cf-55f3bf3a6115",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "DecentMakeover <25679895+DecentMakeover@users.noreply.github.com>"
+    }
+  }
+}
