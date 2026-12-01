@@ -342,15 +342,17 @@ async function openFullBoard($: Engine): Promise<{ ok: boolean; text: string }> 
     : { ok: false, text: `cmux could not open a tab (${clip(made.out, 100)}); run: ${command}` }
 }
 
-/** The cmux workspace and surface the user is looking at (where /board was typed). */
-async function focusedPlace($: Engine): Promise<{ workspace: string; surface: string } | undefined> {
+/** The cmux workspace, pane and surface the user is looking at (where /board was typed). */
+async function focusedPlace($: Engine): Promise<{ workspace: string; pane: string; surface: string } | undefined> {
   const r = await cmux($, ['--json', '--id-format', 'uuids', 'identify'])
   if (!r.ok) return undefined
   try {
-    type Place = { workspace_id?: string; surface_id?: string }
+    type Place = { workspace_id?: string; pane_id?: string; surface_id?: string }
     const d = JSON.parse(r.stdout) as { focused?: Place; caller?: Place }
     for (const p of [d.focused, d.caller]) {
-      if (p?.workspace_id && p.surface_id) return { workspace: p.workspace_id, surface: p.surface_id }
+      if (p?.workspace_id && p.pane_id && p.surface_id) {
+        return { workspace: p.workspace_id, pane: p.pane_id, surface: p.surface_id }
+      }
     }
   } catch {
     // not JSON: no place
@@ -360,8 +362,10 @@ async function focusedPlace($: Engine): Promise<{ workspace: string; surface: st
 
 /**
  * A board of this workspace's own: every workspace can have one, opening its session
- * columns beside it there. Focus it when it already runs here, else split it off to the
- * left of the pane /board was typed in. Outside a cmux workspace, the shared board tab.
+ * columns beside it there. Focus it when it already runs here, else open it as a new tab
+ * in the pane /board was typed in: the board takes that pane's place and the chat stays
+ * a tab behind it (still running), so the columns line up board | session | session
+ * with nothing left over on the right. Outside a cmux workspace, the shared board tab.
  */
 async function openWorkspaceBoard($: Engine): Promise<{ ok: boolean; text: string }> {
   const command = await fullBoardCommand($)
@@ -381,11 +385,11 @@ async function openWorkspaceBoard($: Engine): Promise<{ ok: boolean; text: strin
     if (f.ok) return { ok: true, text: "Switched to this workspace's agents board." }
   }
   const made = await cmux($, [
-    'new-split', 'left', '--workspace', here.workspace, '--surface', here.surface, '--command', command, '--focus', 'true',
+    'new-surface', '--pane', here.pane, '--workspace', here.workspace, '--command', command, '--focus', 'true',
   ])
   return made.ok
-    ? { ok: true, text: 'Opened an agents board in this workspace.' }
-    : { ok: false, text: `cmux could not split this workspace (${clip(made.out, 100)}); run: ${command}` }
+    ? { ok: true, text: 'Opened an agents board in this workspace (this chat is the tab behind it).' }
+    : { ok: false, text: `cmux could not open a tab here (${clip(made.out, 100)}); run: ${command}` }
 }
 
 export const register: Register = on => {

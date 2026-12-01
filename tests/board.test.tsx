@@ -218,17 +218,22 @@ test('/board opens a board in this workspace, and focuses it once it runs there'
     if (argv[0] === '/bin/sh' && argv[2]?.includes('command -v uv')) return ok('/usr/bin/uv\n')
     if (argv[0] === '/bin/sh') return ok(HOME)
     if (argv.includes('identify')) {
-      return ok(JSON.stringify({ focused: { workspace_id: 'WS-TWO', surface_id: 'SURF-CHAT' }, caller: { workspace_id: 'WS-OLD', surface_id: 'X' } }))
+      return ok(JSON.stringify({
+        focused: { workspace_id: 'WS-TWO', pane_id: 'PANE-CHAT', surface_id: 'SURF-CHAT' },
+        caller: { workspace_id: 'WS-OLD', pane_id: 'P', surface_id: 'X' },
+      }))
     }
     return ok()
   })
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
   const run = (args = '') => $.command.run({ command: 'board', args, origin: { kind: 'composer' }, presentation: { isFullscreen: true, columns: 160 } })
 
-  // No board in this workspace yet: one is split off to the left of the chat, in this workspace.
-  expect((await run()).text).toBe('Opened an agents board in this workspace.')
-  const split = ran.find(a => a.includes('new-split'))
-  expect(split?.slice(1, 7)).toEqual(['new-split', 'left', '--workspace', 'WS-TWO', '--surface', 'SURF-CHAT'])
+  // No board in this workspace yet: one opens as a tab in the chat's own pane, so no
+  // pane is left over beside the session columns.
+  expect((await run()).text).toBe('Opened an agents board in this workspace (this chat is the tab behind it).')
+  const tab = ran.find(a => a.includes('new-surface'))
+  expect(tab?.slice(1, 6)).toEqual(['new-surface', '--pane', 'PANE-CHAT', '--workspace', 'WS-TWO'])
+  expect(ran.some(a => a.includes('new-split'))).toBe(false)
   expect(ran.some(a => a.includes('new-workspace') || a.includes('select-workspace'))).toBe(false)
 
   // Its board now runs: /board focuses that pane instead of opening another.

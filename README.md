@@ -20,7 +20,7 @@ Answer `y` to add the marketplace and pick the user scope. Then type `/board`.
 ## Use
 
 - **`/board`** opens the full-screen board. In [cmux](https://cmux.dev) it opens in the workspace you
-  typed it in, split off to the left of that pane, or focuses that workspace's board if it already
+  typed it in, as a new tab in that pane (the chat stays a tab behind it, still running), or focuses that workspace's board if it already
   runs there. Every workspace can have a board of its own: each opens its session columns in its
   own workspace and keeps its own Focus set (pins, hidden rows and preferences are shared).
   Without cmux, `/board` prints the one-line command to run it in any terminal, and shows the
