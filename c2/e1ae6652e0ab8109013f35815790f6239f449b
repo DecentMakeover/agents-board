@@ -1,0 +1,31 @@
+README.md
+  s_68f657b82bcb92::t_ea966465e68543 23
+hooks/register.tsx
+  s_72457c89f66022::t_4509acaf75cda4 345-346,350,353-355,365-368,388,391-392
+tests/board.test.tsx
+  s_72457c89f66022::t_214ae0353bccc6 221-224,231-236
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "c2e1ae6652e0ab8109013f35815790f6239f449b",
+  "prompts": {},
+  "sessions": {
+    "s_68f657b82bcb92": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "3d5e843c-686d-47fd-9363-542efc7948c0",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "DecentMakeover <25679895+DecentMakeover@users.noreply.github.com>"
+    },
+    "s_72457c89f66022": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "005205af-de56-46f6-91cf-55f3bf3a6115",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "DecentMakeover <25679895+DecentMakeover@users.noreply.github.com>"
+    }
+  }
+}
