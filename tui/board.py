@@ -21,6 +21,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -655,6 +656,16 @@ SLOTS = 2              # session panes beside the board by default; 4 makes a 2x
 BOARD_SHARE = 0.32     # of the workspace width, once the slots are open
 
 
+def _locked(fn):
+    """One pane change at a time. Two quick Enters start two worker threads, and Textual's
+    `exclusive` can't stop a thread that's already running: without this both read the
+    same slots, one forgets the pane the other just filled, and a fifth pane gets split off."""
+    def run(self, *a, **kw):
+        with self.lock:
+            return fn(self, *a, **kw)
+    run.__name__, run.__doc__ = fn.__name__, fn.__doc__
+    return run
+
 
 class SideViewer:
     """Up to two session columns to the right of the board: board | slot | slot.
@@ -674,6 +685,8 @@ class SideViewer:
         self.slots: list[dict[str, Any]] = []
         self.max_slots = 4 if _prefs().get("grid") else SLOTS
         self.protected: set[str] = set()   # Focus sessions: other sessions never take their pane
+        self.others = 0                      # panes beside the board on screen, tracked or not
+        self.lock = threading.RLock()
         self._restore()
 
     # The board restarts itself on update: keep the slots it opened.
@@ -732,6 +745,9 @@ class SideViewer:
         whatever else is in that pane, and two columns never share one pane.
         """
         panes = self._panes()
+        board_pane = next((_s(p.get("ref")) for p in panes
+                           if self.board_surface in (p.get("surface_refs") or []) + (p.get("surface_ids") or [])), "")
+        self.others = sum(1 for p in panes if _s(p.get("ref")) != board_pane)
         where: dict[str, str] = {}                 # surface ref or id -> pane ref
         for p in panes:
             for ref in (p.get("surface_refs") or []) + (p.get("surface_ids") or []):
@@ -796,6 +812,7 @@ class SideViewer:
     def show(self, row: Row, focus: bool) -> str:
         return self.show_command(f"claude attach {row.id}", row.key, row.name, focus)
 
+    @_locked
     def show_command(self, command: str, key: str, label: str, focus: bool) -> str:
         self._prune()
         now = time.time()
@@ -807,7 +824,7 @@ class SideViewer:
             self._save()
             return f"{label} is already open"
         flag = "true" if focus else "false"
-        if len(self.slots) < self.max_slots:
+        if self._room():
             # Room for another pane: split it off (right, or down in the grid).
             direction, parent = self._next_split()
             made = _cmux("new-split", direction, "--workspace", self.workspace, "--surface", parent,
@@ -822,7 +839,7 @@ class SideViewer:
             # Both columns busy: the least recently used one that isn't held gets this session.
             slot = self._victim()
             if slot is None:
-                return "Every session pane is held: press l on one of them to release it"
+                return self._no_victim()
             made = _cmux("new-surface", "--pane", slot["pane"], "--workspace", self.workspace,
                          "--command", command, "--focus", flag)
             if made.returncode != 0:
@@ -851,6 +868,7 @@ class SideViewer:
         else:
             _cmux("close-surface", "--surface", surface, "--workspace", self.workspace, "--force")
 
+    @_locked
     def show_tab(self, row: Row, focus: bool) -> str | None:
         """Bring an interactive session's own cmux tab into a column (moved, not copied: the
         session can't run twice). None when cmux doesn't know where that tab is."""
@@ -871,7 +889,7 @@ class SideViewer:
         if home == self.workspace:
             home = ""  # it already lives in the board's workspace: send it to a tab of its own later
         flag = "true" if focus else "false"
-        if len(self.slots) < self.max_slots:
+        if self._room():
             direction, parent = self._next_split()
             made = _cmux("new-split", direction, "--workspace", self.workspace, "--surface", parent, "--focus", "false")
             if made.returncode != 0:
@@ -889,7 +907,7 @@ class SideViewer:
         else:
             slot = self._victim()
             if slot is None:
-                return "Every session pane is held: press l on one of them to release it"
+                return self._no_victim()
             moved = _cmux("move-surface", "--surface", tab, "--pane", slot["pane"], "--workspace", self.workspace, "--focus", flag)
             if moved.returncode != 0:
                 return f"cmux could not move {row.name}: {moved.stderr.strip()[:100]}"
@@ -906,6 +924,16 @@ class SideViewer:
         """Open any session in a column: attach a background one, move an interactive tab."""
         return self.show(row, focus) if row.kind == "bg" and row.id else self.show_tab(row, focus)
 
+    def _room(self) -> bool:
+        """A new pane may be split off: the cap counts every pane beside the board, so tabs
+        or splits the board didn't make still use up room (it never replaces those)."""
+        return len(self.slots) < self.max_slots and self.others < self.max_slots
+
+    def _no_victim(self) -> str:
+        if self.slots:
+            return "Every session pane is held: press l on one of them to release it"
+        return f"All {self.others} panes beside the board hold tabs it didn't open: close one to make room"
+
     def _victim(self) -> dict[str, Any] | None:
         """The pane a new session takes when all are in use: never a held one, and a Focus
         session's only when every free pane shows one; least recently used first."""
@@ -915,6 +943,7 @@ class SideViewer:
         pool = [sl for sl in free if sl.get("key") not in self.protected] or free
         return min(pool, key=lambda sl: sl.get("used", 0))
 
+    @_locked
     def set_grid(self, grid: bool) -> str:
         """2 session panes or a 2x2 grid of 4. Going back to 2 sends the extra ones away
         (least recently used first, held ones kept as long as possible)."""
@@ -931,6 +960,7 @@ class SideViewer:
     def slot_of(self, key: str) -> dict[str, Any] | None:
         return next((sl for sl in self.slots if sl.get("key") == key), None)
 
+    @_locked
     def hold(self, row: Row) -> str:
         """Toggle holding the column that shows `row`: a held column is never replaced by
         another session. A session not open yet is opened (without leaving the board) and held."""
@@ -952,6 +982,7 @@ class SideViewer:
         self._save()
         return f"Opened and holding {row.name} in column {self.slots.index(slot) + 1}"
 
+    @_locked
     def drop(self, key: str) -> None:
         """Take `key` out of its column (its session was archived)."""
         self._prune()
@@ -960,6 +991,7 @@ class SideViewer:
             self.slots.remove(slot)
         self._save()
 
+    @_locked
     def close(self) -> str:
         self._prune()
         if not self.slots:
@@ -1644,12 +1676,13 @@ class Board(App[None]):
         ok, msg, job = keep_session(r)
         if ok:
             # A column showing the interactive tab now shows the background session.
-            slot = self.side.slot_of(r.key)
-            if slot is not None:
-                slot.update(key=job)
-                slot.pop("kind", None)
-                slot.pop("home", None)
-                self.side._save()
+            with self.side.lock:
+                slot = self.side.slot_of(r.key)
+                if slot is not None:
+                    slot.update(key=job)
+                    slot.pop("kind", None)
+                    slot.pop("home", None)
+                    self.side._save()
         self.call_from_thread(self.notify, msg, severity="information" if ok else "warning", timeout=6)
         self.call_from_thread(self.load)
 
