@@ -37,6 +37,7 @@ from textual import on, work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, VerticalScroll
+from textual.suggester import Suggester
 from textual.widgets import Footer, Input, OptionList, Static
 from textual.widgets.option_list import Option
 
@@ -347,6 +348,49 @@ def short_folder(cwd: str) -> str:
     return rel if len(parts) <= 2 else "/".join(parts[-2:])
 
 
+def tilde(path: str) -> str:
+    """`/Users/me/x` -> `~/x`, for showing and pre-filling a path."""
+    home = str(HOME)
+    return "~" + path[len(home):] if path == home or path.startswith(home + "/") else path
+
+
+def folder_path(text: str, base: str) -> Path:
+    """What was typed in the folder box, as an absolute path: `~` expands, and a relative
+    path counts from `base` (the folder the box opened at)."""
+    p = Path(os.path.expanduser(text.strip()))
+    return Path(os.path.normpath(p if p.is_absolute() else Path(base) / p))
+
+
+class FolderSuggester(Suggester):
+    """Completes the last part of a typed path to an existing folder (hidden ones only
+    once a `.` is typed). Shown as grey text; tab or → takes it."""
+
+    def __init__(self) -> None:
+        super().__init__(use_cache=False, case_sensitive=True)
+
+    async def get_suggestion(self, value: str) -> str | None:
+        head, slash, part = value.rpartition("/")
+        if not slash or not part:
+            return None
+        try:
+            names = sorted(e.name for e in os.scandir(os.path.expanduser(head or "/"))
+                           if e.name.startswith(part) and (part.startswith(".") or not e.name.startswith("."))
+                           and e.is_dir())
+        except OSError:
+            return None
+        return f"{head}/{names[0]}/" if names else None
+
+
+class FolderInput(Input):
+    """The folder box: tab takes the suggested completion instead of moving focus."""
+
+    BINDINGS = [Binding("tab", "complete", show=False)]
+
+    def action_complete(self) -> None:
+        self.cursor_position = len(self.value)
+        self.action_cursor_right()
+
+
 def chip(label: str, color: str, *, solid: bool = True) -> Text:
     # Styled as a span, not the Text's base style, so text appended after it stays plain.
     t = Text()
@@ -609,6 +653,7 @@ def _save_prefs(prefs: dict[str, Any]) -> None:
 
 SLOTS = 2              # session panes beside the board by default; 4 makes a 2x2 grid
 BOARD_SHARE = 0.32     # of the workspace width, once the slots are open
+
 
 
 class SideViewer:
@@ -935,6 +980,8 @@ class Board(App[None]):
     #top {{ height: 3; padding: 1 2 0 2; background: {BG}; }}
     #filter {{ dock: top; display: none; margin: 0 2; border: tall {LINE}; background: {PANEL}; }}
     #filter.on {{ display: block; }}
+    #folder {{ dock: top; display: none; margin: 0 2; border: tall {ACCENT}; background: {PANEL}; }}
+    #folder.on {{ display: block; }}
     #body {{ height: 1fr; }}
     #list {{
         width: 3fr; background: {BG}; border: none; padding: 0 1 0 2;
@@ -958,6 +1005,7 @@ class Board(App[None]):
         # The footer shows the everyday keys; ? lists the rest.
         Binding("enter", "jump", "open", priority=False),
         Binding("c", "new_session", "new"),
+        Binding("C", "new_in_folder", "new in folder"),
         Binding("a", "archive", "archive"),
         Binding("f", "pin", "pin/unpin"),
         Binding("z", "undo_archive", "undo archive", show=False),
@@ -1008,11 +1056,14 @@ class Board(App[None]):
         self._focus: set[str] = set()
         self.cursor_key = ""
         self.show_info = bool(_prefs().get("show_info"))
+        self.folder_base = ""   # where the folder box opened: relative paths count from here
 
     # layout
     def compose(self) -> ComposeResult:
         yield Static(id="top")
         yield Input(placeholder="filter by name, folder or question…  (esc clears)", id="filter")
+        yield FolderInput(placeholder="folder for the new session: new ones are created  ·  tab completes  ·  ⏎ start  ·  esc cancel",
+                          id="folder", suggester=FolderSuggester(), select_on_focus=False)
         with Horizontal(id="body"):
             yield OptionList(id="list")
             with VerticalScroll(id="side"):
@@ -1710,7 +1761,8 @@ class Board(App[None]):
             "⏎ open beside the board   space peek   l hold / release a pane   x close sessions\n"
             "w focus / unfocus   o open every focus session   4 two columns / 2x2 grid\n"
             "k keep an interactive session (so closing its tab can't end it)\n"
-            "c new session here (opens beside the board)   a archive · z undo   f pin · unpin\n"
+            "c new session here (opens beside the board)   C new session in any folder (creates it)\n"
+            "a archive · z undo   f pin · unpin\n"
             "h hide · u unhide\n"
             "g by folder / by status   i info panel   / filter\n"
             "p parked   d all done   n alerts   r refresh   q quit",
@@ -1735,12 +1787,63 @@ class Board(App[None]):
         self.notify(f"Starting a session in {short_folder(r.cwd)}…", timeout=2)
         self.run_new_session(r.cwd, "")
 
+    def action_new_in_folder(self) -> None:
+        """Ask for a folder (any folder, a new one is created), then start a session there."""
+        r = self.current()
+        self.folder_base = r.cwd if r is not None and r.cwd else os.getcwd()
+        f = self.query_one("#folder", FolderInput)
+        f.value = tilde(self.folder_base).rstrip("/") + "/"
+        f.add_class("on")
+        f.focus()
+        f.cursor_position = len(f.value)
+
+    def close_folder_input(self) -> None:
+        f = self.query_one("#folder", FolderInput)
+        f.value = ""
+        f.remove_class("on")
+        self.query_one("#list", OptionList).focus()
+
+    @on(Input.Submitted, "#folder")
+    def _folder_done(self, e: Input.Submitted) -> None:
+        text, base = e.value.strip(), self.folder_base
+        self.close_folder_input()
+        if not text:
+            return
+        path = folder_path(text, base)
+        if path.exists() and not path.is_dir():
+            self.notify(f"{tilde(str(path))} is a file, not a folder", severity="error", timeout=5)
+            return
+        verb = "Starting a session in" if path.exists() else "Creating"
+        self.notify(f"{verb} {tilde(str(path))}…", timeout=2)
+        self.run_new_in_folder(str(path))
+
+    @work(thread=True, group="new")
+    def run_new_in_folder(self, cwd: str) -> None:
+        path, created = Path(cwd), not Path(cwd).exists()
+        if created:
+            try:
+                path.mkdir(parents=True)
+            except OSError as err:
+                self.call_from_thread(self.notify, f"Could not create {tilde(cwd)}: {err.strerror or err}",
+                                      severity="error", timeout=6)
+                return
+        if not self.start_and_show(cwd, "", f"Created {tilde(cwd)} · " if created else "") and created:
+            try:
+                path.rmdir()   # don't leave an empty folder behind when the session didn't start
+            except OSError:
+                pass
+
     @work(thread=True, group="new")
     def run_new_session(self, cwd: str, task: str) -> None:
+        self.start_and_show(cwd, task)
+
+    def start_and_show(self, cwd: str, task: str, prefix: str = "") -> bool:
+        """Start a background session in `cwd` and open it beside the board (worker thread)."""
         job, msg = start_background(cwd, task)
+        msg = prefix + msg
         if not job:
             self.call_from_thread(self.notify, msg, severity="error", timeout=6)
-            return
+            return False
         self.call_from_thread(self.load)
         if self.side.available:
             # With a task, watch it start without leaving the board; without one,
@@ -1751,8 +1854,12 @@ class Board(App[None]):
         else:
             msg += f" · claude attach {job}"
         self.call_from_thread(self.notify, msg, timeout=5)
+        return True
 
     def action_cancel_input(self) -> None:
+        if self.query_one("#folder", FolderInput).has_class("on"):
+            self.close_folder_input()
+            return
         self.action_clear_filter()
 
     def action_filter(self) -> None:
@@ -1791,6 +1898,31 @@ async def _selftest() -> None:
             app.render_detail()
             await pilot.pause(0.1)
         assert app.shown, "nothing drawn"
+
+        # The folder box (C): opens pre-filled, tab completes a folder, ⏎ hands over the path, esc closes.
+        import tempfile
+        started: list[str] = []
+        app.run_new_in_folder = started.append  # type: ignore[method-assign]   # never start a real session
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "alpha").mkdir()
+            await pilot.press("C")
+            box = app.query_one("#folder", FolderInput)
+            assert box.has_class("on") and box.has_focus and box.value.endswith("/"), "folder box did not open"
+            box.value = f"{tmp}/al"
+            box.cursor_position = len(box.value)
+            for _ in range(20):
+                await pilot.pause(0.05)
+                if box._suggestion:
+                    break
+            await pilot.press("tab")
+            assert box.value == f"{tmp}/alpha/", f"tab did not complete: {box.value!r}"
+            await pilot.press("n", "e", "w", "enter")
+            await pilot.pause(0.1)
+            assert started == [os.path.normpath(f"{tmp}/alpha/new")], f"wrong folder: {started}"
+            assert not box.has_class("on"), "folder box stayed open"
+            await pilot.press("C", "escape")
+            assert not box.has_class("on"), "esc did not close the folder box"
+        assert folder_path("x", "/a/b") == Path("/a/b/x") and folder_path("~/y", "/a") == HOME / "y"
 
 
 if __name__ == "__main__":

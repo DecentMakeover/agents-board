@@ -43,6 +43,7 @@ Keys on the full-screen board:
 | `i` | show the info panel: full question, suggested reply, original ask (remembered) |
 | `g` | group by folder instead of by status (remembered) |
 | `c` | start a new session in the selected session's folder, opened beside the board |
+| `C` | start a new session in any folder you type (a new folder is created); tab completes |
 | `/` | filter by name, folder or question; `esc` clears |
 | `a` / `z` | archive the selected session / undo the last archive (see below) |
 | `f` | pin / unpin: keep a session in the Pinned section at the top |
@@ -86,6 +87,13 @@ idle background session (`claude --bg`) that opens beside the board with the cur
 type its first prompt there. It shows on the board like any other session, and closing or replacing
 its column never ends it. A folder Claude Code doesn't trust yet answers with its trust message: run
 `claude` there once.
+
+**New session in any folder.** `C` (shift-c) opens a folder box pre-filled with the selected
+session's folder. Edit the path (tab completes a folder name, a relative path counts from the
+pre-filled folder) and press `⏎`: a folder that doesn't exist yet is created, then a session starts
+there exactly as with `c`, and its folder shows up on the board. `esc` cancels. A new folder under a
+folder Claude Code already trusts (say `~/Downloads/new-thing`) is trusted too; one elsewhere gets the
+trust message, and the empty folder is removed again.
 
 **Focus.** `w` puts a session in a ◉ Focus section above Pinned, for the sessions you are actually
 working on, up to four so they all fit on screen at once (each workspace's board has its own Focus); `w` again sends it back (to Pinned, if it
