@@ -1365,10 +1365,14 @@ class Board(App[None]):
                 self.shown.append(r)
             if len(members) > limit:
                 options.append(Option(Text(f"   + {len(members) - limit} more  ·  d shows all", style=FAINT), id=f"more:{g}", disabled=True))
+        # set_options scrolls to the top and re-highlighting scrolls to the row, so a refresh
+        # (every 5 s) would undo the user's scrolling: put the view back where it was.
+        scroll = ol.scroll_y
         ol.set_options(options)
         ids = [o.id for o in options]
         if keep in ids:
             ol.highlighted = ids.index(keep)
+            ol.scroll_to(y=scroll, animate=False, immediate=True, force=True)
         elif ol.highlighted is None or (ol.highlighted < len(options) and options[ol.highlighted].disabled):
             first = next((i for i, o in enumerate(options) if not o.disabled), None)
             ol.highlighted = first
