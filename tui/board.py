@@ -1070,8 +1070,8 @@ class Board(App[None]):
         self.rows: list[Row] = []
         self.loaded_at = 0.0
         self.error = ""
-        self.show_parked = False
-        self.show_done = False
+        self.show_parked = bool(_prefs().get("show_parked"))
+        self.show_done = bool(_prefs().get("show_done"))
         self.alerts = True
         self.primed = False
         self.query_text = ""
@@ -1302,6 +1302,12 @@ class Board(App[None]):
 
     def folder_options(self, rows: list[Row], now: float, before: list[Option] | None = None) -> list[Option]:
         """Sessions grouped by folder: folders that need you first, then the most recently active."""
+        # Parked sessions are hidden unless p, but never silently: a folder that is on the board
+        # counts them in its header and says how to see them.
+        parked: dict[str, list[Row]] = {}
+        for r in rows:
+            if r.group == "parked":
+                parked.setdefault(r.cwd, []).append(r)
         rows = [r for r in rows if r.group != "parked" or self.show_parked]
         folders: dict[str, list[Row]] = {}
         for r in rows:
@@ -1314,7 +1320,8 @@ class Board(App[None]):
 
         options: list[Option] = []
         for cwd, members in sorted(folders.items(), key=urgency_key):
-            options.append(Option(Padding(self.folder_header_prompt(cwd, members), (self._gap((before or []) + options), 0, 0, 0)), id=f"hdr:{cwd}", disabled=True))
+            hidden_parked = [] if self.show_parked else parked.get(cwd, [])
+            options.append(Option(Padding(self.folder_header_prompt(cwd, members + hidden_parked), (self._gap((before or []) + options), 0, 0, 0)), id=f"hdr:{cwd}", disabled=True))
             done = [r for r in members if r.group in ("done", "parked")]
             active = [r for r in members if r.group not in ("done", "parked")]
             limit = len(done) if self.show_done else 3
@@ -1323,6 +1330,14 @@ class Board(App[None]):
                 self.shown.append(r)
             if len(done) > limit:
                 options.append(Option(Text(f"   + {len(done) - limit} more done  ·  d shows all", style=FAINT), id=f"more:{cwd}", disabled=True))
+            if hidden_parked:
+                options.append(Option(Text(f"   + {len(hidden_parked)} parked (not running, over 2 days old)  ·  p shows them", style=FAINT),
+                                      id=f"parked:{cwd}", disabled=True))
+        quiet = sum(len(v) for k, v in parked.items() if k not in folders) if not self.show_parked else 0
+        if quiet:
+            n = len([k for k in parked if k not in folders])
+            options.append(Option(Padding(Text(f"   + {quiet} parked in {n} other folder{'s' if n != 1 else ''}  ·  p shows them", style=FAINT),
+                                          (1, 0, 0, 0)), id="parked:other", disabled=True))
         return options
 
     def render_list(self) -> None:
@@ -1365,6 +1380,10 @@ class Board(App[None]):
                 self.shown.append(r)
             if len(members) > limit:
                 options.append(Option(Text(f"   + {len(members) - limit} more  ·  d shows all", style=FAINT), id=f"more:{g}", disabled=True))
+        n_parked = 0 if (self.by_folder or self.show_parked) else sum(1 for r in rows if r.group == "parked")
+        if n_parked:
+            options.append(Option(Padding(Text(f"   + {n_parked} parked (not running, over 2 days old)  ·  p shows them", style=FAINT),
+                                          (self._gap(options), 0, 0, 0)), id="parked:all", disabled=True))
         # set_options scrolls to the top and re-highlighting scrolls to the row, so a refresh
         # (every 5 s) would undo the user's scrolling: put the view back where it was.
         scroll = ol.scroll_y
@@ -1755,12 +1774,20 @@ class Board(App[None]):
         _save_marks("hidden", {})
         self.render_list()
 
+    def _remember(self, key: str, value: bool) -> None:
+        prefs = _prefs()
+        prefs[key] = value
+        _save_prefs(prefs)
+
     def action_toggle_parked(self) -> None:
         self.show_parked = not self.show_parked
+        self._remember("show_parked", self.show_parked)
+        self.notify(f"parked sessions {'shown' if self.show_parked else 'hidden'}", timeout=2)
         self.render_list()
 
     def action_toggle_done(self) -> None:
         self.show_done = not self.show_done
+        self._remember("show_done", self.show_done)
         self.render_list()
 
     def action_toggle_alerts(self) -> None:
@@ -1935,6 +1962,19 @@ async def _selftest() -> None:
             app.render_detail()
             await pilot.pause(0.1)
         assert app.shown, "nothing drawn"
+
+        # Parked sessions are hidden by default but always counted, in both views.
+        app.show_parked = False
+        for by_folder, want in ((True, "parked:other"), (False, "parked:all")):
+            app.by_folder = by_folder
+            app.render_list()
+            ids = [o.id for o in app.query_one("#list", OptionList)._options]
+            assert want in ids, f"hidden parked sessions left no trace ({want})"
+        app.show_parked = True
+        app.render_list()
+        ids = [o.id for o in app.query_one("#list", OptionList)._options]
+        assert not any((i or "").startswith("parked:") for i in ids), "parked note shown while parked are listed"
+        app.show_parked = False
 
         # The folder box (C): opens pre-filled, tab completes a folder, ⏎ hands over the path, esc closes.
         import tempfile

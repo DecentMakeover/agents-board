@@ -51,8 +51,8 @@ Keys on the full-screen board:
 | `o` | open every Focus session beside the board at once |
 | `4` | two session columns, or a 2x2 grid of four (remembered) |
 | `h` / `u` | hide a session until its state changes / unhide all |
-| `p` | show parked sessions |
-| `d` | show every finished session, not just the latest 8 |
+| `p` | show parked sessions (remembered; when off, each folder says how many are hidden) |
+| `d` | show every finished session, not just the latest 8 (remembered) |
 | `n` | alerts on/off |
 | `r` / `q` | refresh now / quit |
 
