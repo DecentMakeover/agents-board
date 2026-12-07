@@ -703,6 +703,15 @@ class SideViewer:
                            "key": _s(saved.get("key")), "used": 0}]
 
     def _save(self) -> None:
+        # Keep each column's surface id as well as its ref: a cmux restart renumbers the refs,
+        # and without the id the board would no longer know which panes are its own.
+        if any(sl.get("surface") and not sl.get("surface_id") for sl in self.slots):
+            ids = {}
+            for p in self._panes():
+                ids.update(zip(p.get("surface_refs") or [], p.get("surface_ids") or []))
+            for sl in self.slots:
+                if not sl.get("surface_id") and sl.get("surface") in ids:
+                    sl["surface_id"] = _s(ids[sl["surface"]])
         try:
             STATE.mkdir(parents=True, exist_ok=True)
             self._file().write_text(json.dumps({"slots": self.slots}))
@@ -749,15 +758,24 @@ class SideViewer:
                            if self.board_surface in (p.get("surface_refs") or []) + (p.get("surface_ids") or [])), "")
         self.others = sum(1 for p in panes if _s(p.get("ref")) != board_pane)
         where: dict[str, str] = {}                 # surface ref or id -> pane ref
+        ref_of: dict[str, str] = {}                # surface id -> its current ref
+        id_of: dict[str, str] = {}                 # surface ref -> its id
         for p in panes:
             for ref in (p.get("surface_refs") or []) + (p.get("surface_ids") or []):
                 where[ref] = _s(p.get("ref"))
+            for ref, sid in zip(p.get("surface_refs") or [], p.get("surface_ids") or []):
+                ref_of[_s(sid)], id_of[_s(ref)] = _s(ref), _s(sid)
         kept: list[dict[str, Any]] = []
         taken: set[str] = set()
         for slot in sorted(self.slots, key=lambda sl: -sl.get("used", 0)):   # newest wins a pane
+            # A restart of cmux renumbers every ref but keeps the ids: follow the id first.
+            sid = slot.get("surface_id", "")
+            if sid and sid in ref_of:
+                slot["surface"] = ref_of[sid]
             pane = where.get(slot.get("surface", ""))
             if not pane or pane in taken or pane == where.get(self.board_surface):
                 continue
+            slot["surface_id"] = id_of.get(slot["surface"], sid)
             slot["pane"] = pane
             taken.add(pane)
             kept.append(slot)
@@ -838,6 +856,23 @@ class SideViewer:
         else:
             # Both columns busy: the least recently used one that isn't held gets this session.
             slot = self._victim()
+            if slot is None and not self.slots:
+                # Every pane beside the board holds tabs it didn't open (or it lost track of its
+                # own, e.g. after cmux restarted): add a tab to the rightmost one, closing nothing.
+                pane = self._rightmost_other()
+                if not pane:
+                    return self._no_victim()
+                made = _cmux("new-surface", "--pane", pane, "--workspace", self.workspace,
+                             "--command", command, "--focus", flag)
+                if made.returncode != 0:
+                    return f"cmux: {made.stderr.strip()[:120]}"
+                surface = made.stdout.split()[1] if len(made.stdout.split()) > 1 else ""
+                slot = {"pane": pane, "surface": surface, "key": key, "used": now}
+                self.slots.append(slot)
+                if focus and surface:
+                    _cmux("focus-panel", "--panel", surface, "--workspace", self.workspace)
+                self._save()
+                return f"{label} opened as a tab in the rightmost pane"
             if slot is None:
                 return self._no_victim()
             made = _cmux("new-surface", "--pane", slot["pane"], "--workspace", self.workspace,
@@ -928,6 +963,19 @@ class SideViewer:
         """A new pane may be split off: the cap counts every pane beside the board, so tabs
         or splits the board didn't make still use up room (it never replaces those)."""
         return len(self.slots) < self.max_slots and self.others < self.max_slots
+
+    def _rightmost_other(self) -> str:
+        """The rightmost pane that isn't the board's (top one of its column)."""
+        best, best_xy = "", (-1.0, 0.0)
+        for p in self._panes():
+            refs = (p.get("surface_refs") or []) + (p.get("surface_ids") or [])
+            if self.board_surface in refs:
+                continue
+            f = p.get("pixel_frame") or {}
+            xy = (f.get("x", 0), -f.get("y", 0))
+            if xy > best_xy:
+                best, best_xy = _s(p.get("ref")), xy
+        return best
 
     def _no_victim(self) -> str:
         if self.slots:
@@ -1913,8 +1961,16 @@ class Board(App[None]):
             # With a task, watch it start without leaving the board; without one,
             # put the cursor in it so the first prompt can be typed right away.
             label = task[:40] or f"new session in {short_folder(cwd)}"
-            self.side.show_command(f"claude attach {job}", job, label, focus=not task)
-            msg += " · on the right" + ("" if task else ": type its first prompt there")
+            why = self.side.show_command(f"claude attach {job}", job, label, focus=not task)
+            if self.side.slot_of(job) is not None:
+                msg += " · on the right" + ("" if task else ": type its first prompt there")
+            else:
+                # No pane beside the board for it: give it a tab of its own rather than nothing.
+                made = _cmux("new-workspace", "--name", label, "--cwd", cwd,
+                             "--command", f"claude attach {job}", "--focus", "true" if not task else "false")
+                msg += f" · {why} · " + (f"opened in a new tab" if made.returncode == 0 else f"run: claude attach {job}")
+                self.call_from_thread(self.notify, msg, severity="warning", timeout=8)
+                return True
         else:
             msg += f" · claude attach {job}"
         self.call_from_thread(self.notify, msg, timeout=5)
