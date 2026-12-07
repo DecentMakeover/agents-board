@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -46,6 +47,10 @@ HOME = Path.home()
 CLAUDE = HOME / ".claude"
 CMUX = "/Applications/cmux.app/Contents/Resources/bin/cmux"
 STATE = Path(os.environ.get("AGENTS_BOARD_STATE") or CLAUDE / "agents-board")  # a separate folder for test boards
+CODEX = Path(os.environ.get("CODEX_HOME") or HOME / ".codex")
+CODEX_DAYS = 14          # Codex threads touched in the last 14 days are listed (pinned ones always)
+CODEX_TAIL = 512_000     # bytes read from the end of a Codex transcript to find its latest turn
+CODEX_SOURCES = {"vscode": "app", "cli": "cli"}   # the Codex app's threads and terminal `codex`; not `codex exec` or subagents
 STUCK_MS = 15 * 60_000
 PARK_MS = 2 * 86_400_000
 DONE_SHOWN = 8
@@ -75,6 +80,7 @@ SLATE = "#8c95a8"
 AMBER_SOFT = "#9c8247"   # needs you, but its process has exited ("asleep")
 RED_SOFT = "#a35a5a"
 BLUE = "#7f9cc9"     # done: its own calm colour, not faded out
+CODEX_TAG = "#6fc7d6"  # the tag on a Codex row
 
 GROUPS: dict[str, dict[str, str]] = {
     "needs": {"title": "NEEDS YOU", "color": AMBER, "glyph": "●", "chip": "need you"},
@@ -95,7 +101,7 @@ class Row:
     session_id: str
     name: str
     cwd: str
-    kind: str  # "bg" | "tab"
+    kind: str  # "bg" | "tab" | "codex"
     pid: int
     group: str
     since: float  # epoch ms the timer counts from
@@ -264,6 +270,13 @@ def demo_rows() -> list[Row]:
         r("8f9a0b1c", "triage new issues", "code/shop", "done", 60 * 9, "Labelled 23 issues; 4 need a decision from you."),
     ]
     rows += [r(f"p{i:07d}", f"old experiment {i}", "code/sandbox", "parked", 60 * 24 * (3 + i), "needs input", pid=0) for i in range(6)]
+    for key, name, group, mins, via, state, note in (
+            ("cx-app-1", "review the pricing page copy", "working", 0.5, "app", "working", "Reading the pricing page and the style guide"),
+            ("cx-cli-1", "port the CSV importer", "done", 50, "cli", "done", "Ported; 14 tests pass. Ready for a look.")):
+        row = r(key, name, "code/webapp", group, mins, note, kind="codex", pid=0, state=state,
+                latest=note if state == "working" else "", result=note if state == "done" else "")
+        row.key, row.id, row.session_id, row.extra = f"codex:{key}", key, key, {"via": via}
+        rows.append(row)
     return sort_rows(rows)
 
 
@@ -293,7 +306,202 @@ def load_rows() -> list[Row]:
                 except OSError:
                     pass
         rows.append(classify(a, job, pidf, t_at, now))
+    try:
+        rows += codex_rows(now)
+    except Exception:  # Codex's files are its own internals: never let them take the board down
+        pass
     return sort_rows(rows)
+
+
+# ── Codex ──────────────────────────────────────────────────────────────────
+# Codex keeps no list of running sessions, so its threads are read from their transcripts
+# (~/.codex/sessions/**/rollout-*.jsonl): the first line names the thread and its folder, and
+# task_started / task_complete / turn_aborted events say whether a turn is still running.
+_codex_cache: dict[str, tuple[float, int, dict[str, Any]]] = {}
+
+
+def _codex_text(item: Any) -> str:
+    parts = item.get("content") if isinstance(item, dict) else None
+    return _flat(" ".join(_s(p.get("text")) for p in parts if isinstance(p, dict))) if isinstance(parts, list) else ""
+
+
+def codex_heartbeat(text: str) -> str | None:
+    """A Codex automation run answers in <heartbeat> markup. None: not one. "": one that chose
+    not to notify. Otherwise its message."""
+    if not text.lstrip().startswith("<heartbeat>"):
+        return None
+    if re.search(r"<decision>\s*DONT_NOTIFY\s*</decision>", text):
+        return ""
+    m = re.search(r"<message>(.*?)</message>", text, re.S)
+    return _flat(m.group(1)) if m else "automation run"
+
+
+def codex_scan(path: Path) -> dict[str, Any] | None:
+    """One Codex transcript: thread id, folder, source, first ask, and where its latest turn stands.
+    None for a thread this board doesn't list (a subagent, `codex exec`, no turn yet)."""
+    st = path.stat()
+    hit = _codex_cache.get(str(path))
+    if hit and hit[0] == st.st_mtime and hit[1] == st.st_size:
+        return hit[2]
+    info: dict[str, Any] | None = None
+    with path.open("rb") as f:
+        try:
+            meta = json.loads(f.readline()).get("payload") or {}
+        except Exception:
+            meta = {}
+        source = meta.get("source")
+        if isinstance(source, str) and source in CODEX_SOURCES and meta.get("id"):
+            intent = ""
+            for _ in range(400):   # the first ask is near the top
+                line = f.readline()
+                if not line:
+                    break
+                if b'"UserMessage"' in line:
+                    try:
+                        intent = _codex_text(json.loads(line)["payload"]["item"])
+                    except Exception:
+                        pass
+                    break
+            start = max(0, st.st_size - CODEX_TAIL)
+            f.seek(start)
+            lines = f.read().split(b"\n")[1 if start else 0:]
+            turn, started, ended, last, latest, aborted = None, 0.0, 0.0, "", "", False
+            before: tuple = (0.0, "", "", False)
+            for line in lines:
+                if b'"task_' not in line and b'"turn_aborted"' not in line and b'"AgentMessage"' not in line:
+                    continue
+                try:
+                    d = json.loads(line)
+                except Exception:
+                    continue
+                p = d.get("payload") or {}
+                t = p.get("type")
+                if t == "task_started":
+                    before = (ended, last, latest, aborted)
+                    turn, started, aborted = True, _iso_ms(d.get("timestamp")), False
+                elif t == "task_complete":
+                    beat = codex_heartbeat(_s(p.get("last_agent_message")))
+                    if beat is not None and not beat:
+                        # A scheduled automation run that chose not to notify: the thread
+                        # stays as its last real turn left it.
+                        turn, (ended, last, latest, aborted) = False, before
+                        continue
+                    turn, ended, aborted = False, _iso_ms(d.get("timestamp")), False
+                    last = beat or _flat(_s(p.get("last_agent_message"))) or last
+                elif t == "turn_aborted":
+                    turn, ended, aborted = False, _iso_ms(d.get("timestamp")), True
+                elif t == "item_completed" and (p.get("item") or {}).get("type") == "AgentMessage":
+                    text = _codex_text(p["item"])
+                    latest = (codex_heartbeat(text) if text.startswith("<heartbeat>") else text) or latest
+            if turn is None and start:
+                turn = True   # one turn longer than the tail: it started before it, and hasn't ended
+            if turn is False and not ended:
+                turn = None   # only silent automation runs in view: nothing here for you
+            if turn is not None:
+                info = {"id": _s(meta["id"]), "cwd": _s(meta.get("cwd")), "via": CODEX_SOURCES[source],
+                        "intent": intent, "open": turn, "started": started, "ended": ended,
+                        "last": last, "latest": latest, "aborted": aborted, "at": st.st_mtime * 1000}
+    _codex_cache[str(path)] = (st.st_mtime, st.st_size, info)
+    return info
+
+
+def codex_names() -> dict[str, str]:
+    """Thread names, from Codex's own index (the latest entry for an id wins: renames)."""
+    names: dict[str, str] = {}
+    try:
+        text = (CODEX / "session_index.jsonl").read_text(errors="replace")
+    except OSError:
+        return names
+    for line in text.splitlines():
+        try:
+            d = json.loads(line)
+        except Exception:
+            continue
+        if isinstance(d, dict) and d.get("id") and d.get("thread_name"):
+            names[_s(d["id"])] = _flat(_s(d["thread_name"]))
+    return names
+
+
+def classify_codex(c: dict[str, Any], name: str, now: float) -> Row:
+    activity = c["at"]
+    if c["open"]:
+        if now - activity > PARK_MS:
+            group, note = "parked", "its turn never finished (Codex closed mid-turn?)"
+        elif now - activity > STUCK_MS:
+            group, note = "stuck", "no progress" + (f" · {c['latest']}" if c["latest"] else "")
+        else:
+            group, note = "working", c["latest"] or "working"
+        since = activity
+    else:
+        since = c["ended"] or activity
+        group = "parked" if now - since > PARK_MS else "done"
+        note = "stopped by you" if c["aborted"] else (c["last"] or "turn finished")
+    state = "working" if c["open"] else "stopped" if c["aborted"] else "done"
+    return Row(
+        key=f"codex:{c['id']}", id=c["id"], session_id=c["id"],
+        name=name or (c["intent"][:60] if c["intent"] else "codex thread"),
+        cwd=c["cwd"], kind="codex", pid=0, group=group, since=since, note=note,
+        stamp=activity, state=state, latest=c["latest"] if c["open"] else "", intent=c["intent"],
+        result=c["last"] if not c["open"] else "", extra={"via": c["via"]},
+    )
+
+
+def codex_rows(now: float) -> list[Row]:
+    root = CODEX / "sessions"
+    if not root.is_dir():
+        return []
+    keep = {k.removeprefix("codex:") for k in (*_marks("pins"), *_marks(FOCUS))}
+    names = None
+    rows = []
+    for path in root.glob("*/*/*/rollout-*.jsonl"):
+        try:
+            recent = now - path.stat().st_mtime * 1000 < CODEX_DAYS * 86_400_000
+            if not recent and path.stem[-36:] not in keep:
+                continue
+            c = codex_scan(path)
+        except OSError:
+            continue
+        if c is None:
+            continue
+        if names is None:
+            names = codex_names()
+        row = classify_codex(c, names.get(c["id"], ""), now)
+        # The Codex app holds many quick one-off threads: an old finished one stays off the
+        # board (Codex keeps it) unless it is pinned or in Focus.
+        if row.group != "parked" or c["id"] in keep:
+            rows.append(row)
+    return rows
+
+
+def open_codex(row: Row) -> str:
+    """A Codex app thread opens in the Codex app, straight on that thread."""
+    out = subprocess.run(["open", f"codex://threads/{row.id}"], capture_output=True, text=True, timeout=10)
+    return f"Opened {row.name} in the Codex app" if out.returncode == 0 else f"Could not open the Codex app: {out.stderr.strip()[:100]}"
+
+
+def codex_resumable(row: Row) -> bool:
+    """A terminal Codex session between turns can be resumed in a column. One mid-turn is still
+    running in its own terminal, and an app thread belongs to the Codex app: two writers on one
+    thread would clash."""
+    return row.kind == "codex" and row.extra.get("via") == "cli" and row.state != "working"
+
+
+def codex_jump_hint(row: Row) -> str:
+    if row.extra.get("via") == "app":
+        return "open in the Codex app"
+    return "its own terminal tab has it" if row.state == "working" else f"codex resume {row.id[:8]}…"
+
+
+def codex_jump(row: Row) -> str:
+    if row.extra.get("via") == "app":
+        return open_codex(row)
+    if row.state == "working":
+        return f"{row.name} is mid-turn in its own terminal: switch to that tab"
+    return f"run: {codex_resume_command(row)}"
+
+
+def codex_resume_command(row: Row) -> str:
+    return f"cd {shlex.quote(row.cwd or str(HOME))} && codex resume {row.id}"
 
 
 # ── formatting ─────────────────────────────────────────────────────────────
@@ -956,7 +1164,10 @@ class SideViewer:
         return f"{row.name} moved into column {self.slots.index(slot) + 1} (it goes back to its tab when replaced)"
 
     def open_row(self, row: Row, focus: bool) -> str | None:
-        """Open any session in a column: attach a background one, move an interactive tab."""
+        """Open any session in a column: attach a background one, move an interactive tab,
+        resume a finished terminal Codex session. None for one that can't go in a column."""
+        if row.kind == "codex":
+            return self.show_command(codex_resume_command(row), row.key, row.name, focus) if codex_resumable(row) else None
         return self.show(row, focus) if row.kind == "bg" and row.id else self.show_tab(row, focus)
 
     def _room(self) -> bool:
@@ -1021,6 +1232,8 @@ class SideViewer:
             return (f"Holding {row.name} in column {n}: other sessions use the other column"
                     if slot["held"] else f"Released column {n}: it takes new sessions again")
         msg = self.open_row(row, focus=False)
+        if msg is None and row.kind == "codex":
+            return f"{row.name}: {codex_jump_hint(row)}, it can't be held in a column"
         if msg is None:
             return f"{row.name}: cmux doesn't know which tab it runs in, so it can't be moved into a column"
         slot = self.slot_of(row.key)
@@ -1086,6 +1299,7 @@ class Board(App[None]):
         Binding("enter", "jump", "open", priority=False),
         Binding("c", "new_session", "new"),
         Binding("C", "new_in_folder", "new in folder"),
+        Binding("X", "new_codex", "new codex", show=False),
         Binding("a", "archive", "archive"),
         Binding("f", "pin", "pin/unpin"),
         Binding("z", "undo_archive", "undo archive", show=False),
@@ -1310,6 +1524,8 @@ class Board(App[None]):
             name.append(f"   {short_folder(r.cwd)}", style=FAINT)
         if r.kind == "tab":
             name.append("   interactive", style=ACCENT)
+        elif r.kind == "codex":
+            name.append("   codex" + (" cli" if r.extra.get("via") == "cli" else ""), style=CODEX_TAG)
         slot = self.side.slot_of(r.key) if self.side.available else None
         if slot is not None:
             name.append("   ◨ held" if slot.get("held") else "   ◨ open", style=f"bold {ACCENT}" if slot.get("held") else FAINT)
@@ -1523,8 +1739,14 @@ class Board(App[None]):
         facts.add_column(style=FAINT, no_wrap=True)
         facts.add_column(style=SOFT)
         facts.add_row("folder", r.cwd.replace(str(HOME), "~"))
-        facts.add_row("session", f"background job {r.id}" if r.kind == "bg" else "interactive tab")
-        facts.add_row("process", f"running · pid {r.pid}" if r.pid else "not running · Enter resumes it")
+        if r.kind == "codex":
+            app = r.extra.get("via") == "app"
+            facts.add_row("session", f"Codex {'app thread' if app else 'terminal session'} {r.id}")
+            facts.add_row("process", "in the Codex app · Enter opens it there" if app else
+                          "mid-turn in its own terminal" if r.state == "working" else "between turns · Enter resumes it")
+        else:
+            facts.add_row("session", f"background job {r.id}" if r.kind == "bg" else "interactive tab")
+            facts.add_row("process", f"running · pid {r.pid}" if r.pid else "not running · Enter resumes it")
         if r.extra.get("tasks"):
             facts.add_row("in flight", r.extra["tasks"])
         parts.append(facts)
@@ -1553,6 +1775,8 @@ class Board(App[None]):
             hint.append("open on the right", style=DIM)
             hint.append("   space ", style=f"bold {ACCENT}")
             hint.append("peek", style=DIM)
+        elif r.kind == "codex":
+            hint.append(codex_jump_hint(r), style=DIM)
         else:
             hint.append("jump to its tab" if Path(CMUX).exists() else f"claude attach {r.id}", style=DIM)
         if r.kind == "bg" and r.state in ARCHIVABLE:
@@ -1602,13 +1826,19 @@ class Board(App[None]):
         self.run_close_side()
 
     def opens_on_side(self, r: Row) -> bool:
+        if r.kind == "codex":
+            return self.side.available and codex_resumable(r)
         return self.side.available and (r.kind == "bg" and bool(r.id) or r.kind == "tab" and bool(r.pid))
 
     @work(thread=True, exclusive=True, group="jump")
     def run_jump(self, r: Row, focus: bool) -> None:
         # Background sessions open in the split on the right; an interactive tab
         # can't be attached elsewhere, so that one still switches to its own tab.
-        msg = (self.side.open_row(r, focus) if self.opens_on_side(r) else None) or jump(r)
+        # A Codex app thread opens in the Codex app.
+        if r.kind == "codex" and not self.opens_on_side(r):
+            msg = codex_jump(r)
+        else:
+            msg = (self.side.open_row(r, focus) if self.opens_on_side(r) else None) or jump(r)
         self.call_from_thread(self.notify, msg, timeout=3)
         self.call_from_thread(self.tick)
 
@@ -1623,6 +1853,9 @@ class Board(App[None]):
             return
         if DEMO:
             self.notify(f"demo mode · this would archive {r.name}", timeout=3)
+            return
+        if r.kind == "codex":
+            self.notify(f"{r.name} is a Codex thread: archive it in Codex  ·  h hides it here", severity="warning", timeout=4)
             return
         if r.kind != "bg" or not r.id:
             self.notify(f"{r.name} is an interactive tab: close its tab to end it", severity="warning", timeout=4)
@@ -1735,6 +1968,9 @@ class Board(App[None]):
             return
         if DEMO:
             self.notify(f"demo mode · this would keep {r.name} on the board", timeout=3)
+            return
+        if r.kind == "codex":
+            self.notify(f"{r.name} is a Codex thread: Codex keeps it, closing a tab doesn't lose it", timeout=3)
             return
         if r.kind != "tab":
             self.notify(f"{r.name} is already a background session on the board", timeout=3)
@@ -1874,6 +2110,7 @@ class Board(App[None]):
             "w focus / unfocus   o open every focus session   4 two columns / 2x2 grid\n"
             "k keep an interactive session (so closing its tab can't end it)\n"
             "c new session here (opens beside the board)   C new session in any folder (creates it)\n"
+            "X new Codex session here   codex rows: ⏎ opens an app thread in the Codex app\n"
             "a archive · z undo   f pin · unpin\n"
             "h hide · u unhide\n"
             "g by folder / by status   i info panel   / filter\n"
@@ -1898,6 +2135,34 @@ class Board(App[None]):
             return
         self.notify(f"Starting a session in {short_folder(r.cwd)}…", timeout=2)
         self.run_new_session(r.cwd, "")
+
+    def action_new_codex(self) -> None:
+        """Start a terminal Codex session in the selected session's folder, beside the board.
+        It joins the board (tagged codex cli) once its first prompt is sent."""
+        r = self.current()
+        if r is None or not r.cwd:
+            self.notify("Pick a session first: the Codex session starts in its folder", timeout=3)
+            return
+        if DEMO:
+            self.notify(f"demo mode · this would start Codex in {short_folder(r.cwd)}", timeout=3)
+            return
+        self.run_new_codex(r.cwd)
+
+    @work(thread=True, group="new")
+    def run_new_codex(self, cwd: str) -> None:
+        command = f"cd {shlex.quote(cwd)} && codex"
+        label = f"codex in {short_folder(cwd)}"
+        if self.side.available:
+            msg = self.side.show_command(command, f"codex-new:{time.time()}", label, focus=True)
+            if "opened" not in msg:   # no pane beside the board: a tab of its own
+                made = _cmux("new-workspace", "--name", label, "--cwd", cwd, "--command", "codex", "--focus", "true")
+                msg = "Codex opened in a new tab" if made.returncode == 0 else f"{msg} · run: {command}"
+        elif Path(CMUX).exists():
+            made = _cmux("new-workspace", "--name", label, "--cwd", cwd, "--command", "codex", "--focus", "true")
+            msg = "Codex opened in a new tab" if made.returncode == 0 else f"cmux: {made.stderr.strip()[:100]} · run: {command}"
+        else:
+            msg = f"run: {command}"
+        self.call_from_thread(self.notify, msg + "  ·  it joins the board after its first prompt", timeout=5)
 
     def action_new_in_folder(self) -> None:
         """Ask for a folder (any folder, a new one is created), then start a session there."""

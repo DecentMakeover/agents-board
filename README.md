@@ -44,6 +44,7 @@ Keys on the full-screen board:
 | `g` | group by folder instead of by status (remembered) |
 | `c` | start a new session in the selected session's folder, opened beside the board |
 | `C` | start a new session in any folder you type (a new folder is created); tab completes |
+| `X` | start a terminal Codex session in the selected session's folder, beside the board |
 | `/` | filter by name, folder or question; `esc` clears |
 | `a` / `z` | archive the selected session / undo the last archive (see below) |
 | `f` | pin / unpin: keep a session in the Pinned section at the top |
@@ -71,6 +72,17 @@ Interactive sessions (the ones marked `tab`) open in a column too: their own cmu
 the column (a session can't run in two places), and when the column is replaced, released or closed
 the tab goes back to its own workspace, still running. Without cmux, the board tells you the
 `claude attach <id>` to run.
+
+**Codex sessions.** Codex threads are on the full-screen board too (not the compact pane), tagged `codex` (a Codex app thread) or
+`codex cli` (a terminal `codex` session). Codex has no list of running sessions, so the board reads
+their transcripts in `~/.codex/sessions/`: a turn in progress is *working* (or *stuck* after 15 quiet
+minutes), a finished one is *done* with Codex's last reply as its note, and one you stopped says so.
+Subagent threads, `codex exec` runs and scheduled automation runs that chose not to notify are left
+out. The Codex app holds many quick one-off threads, so a Codex thread older than 2 days leaves the
+board unless it is pinned or in Focus. `⏎` opens an app thread in the Codex app, on that thread;
+a terminal session between turns resumes in a column (`codex resume <id>`). Archive and keep are
+Claude-only. Codex sessions never show *needs you*: a pending Codex approval isn't in its transcript, so
+the board can't see it.
 
 **Interactive sessions.** A session started by typing `claude` in a terminal is *interactive*: it
 lives in that tab and ends when the tab closes, so it leaves the board. Those rows are tagged
@@ -156,7 +168,9 @@ Every 5 seconds (10 for the pane, and only while it is open) it reads:
 - `~/.claude/jobs/<id>/state.json`: what a background job is asking, its suggested reply,
   whether it has background tasks in flight, and when it last changed;
 - `~/.claude/sessions/<pid>.json` and the transcript's modification time: when a session last did
-  anything, which is what tells *stuck* from *busy*.
+  anything, which is what tells *stuck* from *busy*;
+- `~/.codex/sessions/**/rollout-*.jsonl` and `~/.codex/session_index.jsonl`: Codex threads, their names
+  and where their latest turn stands.
 
 It makes no model calls and sends nothing anywhere. Hidden rows and alert de-duplication are kept
 in `~/.claude/agents-board/`.
