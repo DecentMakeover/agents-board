@@ -67,7 +67,9 @@ session is in (opening it first if needed): other sessions then only use the oth
 task can stay in view while you work through the rest; `l` on it again releases it. Rows open in a
 column are tagged ◨ open, the held one ◨ held. Closing or
 replacing a column only detaches: the session keeps running. A session marked *asleep* (its process
-has exited) resumes when attached.
+has exited) resumes when attached. A pane beside the board that shows a `claude attach` view counts
+as a column even if the board lost track of it (after a cmux restart, or an attach typed by hand), so a
+new session replaces it instead of piling up as an extra tab.
 
 Interactive sessions (the ones marked `tab`) open in a column too: their own cmux tab is *moved* into
 the column (a session can't run in two places), and when the column is replaced, released or closed

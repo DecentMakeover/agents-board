@@ -668,6 +668,23 @@ def agy_env_tab(pid: int) -> dict[str, Any]:
     return _agy_env[pid]
 
 
+_ATTACH_RE = re.compile(r"(?:^|/)claude attach ([0-9A-Za-z_-]+)")
+_SURFACE_RE = re.compile(r"\bCMUX_SURFACE_ID=([0-9A-Fa-f-]{36})\b|cmux-cli-shims/([0-9A-Fa-f-]{36})")
+
+
+def attach_views() -> dict[str, str]:
+    """Surface id (upper case) -> session id of every running `claude attach <id>` view.
+    Claude drops the CMUX_* variables but keeps PATH, whose per-tab shim names the tab."""
+    out = subprocess.run(["ps", "-A", "-E", "-ww", "-o", "command="], capture_output=True, text=True, timeout=5)
+    views: dict[str, str] = {}
+    for line in out.stdout.splitlines():
+        m = _ATTACH_RE.search(line)
+        s = _SURFACE_RE.search(line) if m else None
+        if m and s:
+            views[(s.group(1) or s.group(2)).upper()] = m.group(1)
+    return views
+
+
 def agy_resume_command(row: Row) -> str:
     return f"cd {shlex.quote(row.cwd or str(HOME))} && agy --conversation {row.id}"
 
@@ -1188,7 +1205,24 @@ class SideViewer:
             slot["pane"] = pane
             taken.add(pane)
             kept.append(slot)
-        xy = {_s(p.get("ref")): ((p.get("pixel_frame") or {}).get("x", 0), (p.get("pixel_frame") or {}).get("y", 0))
+        # A pane showing a `claude attach` view is safe to reuse (replacing it only detaches),
+        # so adopt it even if this board lost track of it (a cmux restart, an older state file
+        # or an attach typed by hand). Least recently used, so it is replaced first.
+        others = [p for p in panes if _s(p.get("ref")) not in taken and _s(p.get("ref")) != board_pane]
+        if others and len(kept) < self.max_slots:
+            try:
+                views = attach_views()
+            except Exception:
+                views = {}
+            for p in others:
+                for ref, sid in zip(p.get("surface_refs") or [], p.get("surface_ids") or []):
+                    session = views.get(_s(sid).upper())
+                    if session and len(kept) < self.max_slots:
+                        kept.append({"pane": _s(p.get("ref")), "surface": _s(ref), "surface_id": _s(sid),
+                                     "key": session, "used": 0})
+                        taken.add(_s(p.get("ref")))
+                        break
+        xy ={_s(p.get("ref")): ((p.get("pixel_frame") or {}).get("x", 0), (p.get("pixel_frame") or {}).get("y", 0))
               for p in panes}
         self.slots = sorted(kept, key=lambda sl: xy.get(sl["pane"], (0, 0)))   # by column, then top to bottom
 
