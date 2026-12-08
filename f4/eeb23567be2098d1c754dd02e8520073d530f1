@@ -1,0 +1,22 @@
+tui/board.py
+  s_ba385b71144d42::t_cfb314e807a7ab 1208-1225
+  s_ba385b71144d42::t_3e1f320851a2be 671-687
+README.md
+  s_ba385b71144d42::t_6bb4770393f068 70-72
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "f4eeb23567be2098d1c754dd02e8520073d530f1",
+  "prompts": {},
+  "sessions": {
+    "s_ba385b71144d42": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "f3188044-7a72-42e4-b0a4-2355a63fb81c",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "DecentMakeover <25679895+DecentMakeover@users.noreply.github.com>"
+    }
+  }
+}
