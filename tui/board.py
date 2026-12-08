@@ -51,6 +51,7 @@ CODEX = Path(os.environ.get("CODEX_HOME") or HOME / ".codex")
 CODEX_DAYS = 14          # Codex threads touched in the last 14 days are listed (pinned ones always)
 CODEX_TAIL = 512_000     # bytes read from the end of a Codex transcript to find its latest turn
 CODEX_SOURCES = {"vscode": "app", "cli": "cli"}   # the Codex app's threads and terminal `codex`; not `codex exec` or subagents
+AGY = Path(os.environ.get("AGY_HOME") or HOME / ".gemini" / "antigravity-cli")   # Antigravity CLI (`agy`)
 STUCK_MS = 15 * 60_000
 PARK_MS = 2 * 86_400_000
 DONE_SHOWN = 8
@@ -81,6 +82,7 @@ AMBER_SOFT = "#9c8247"   # needs you, but its process has exited ("asleep")
 RED_SOFT = "#a35a5a"
 BLUE = "#7f9cc9"     # done: its own calm colour, not faded out
 CODEX_TAG = "#6fc7d6"  # the tag on a Codex row
+AGY_TAG = "#8fb8ff"    # the tag on an Antigravity row
 
 GROUPS: dict[str, dict[str, str]] = {
     "needs": {"title": "NEEDS YOU", "color": AMBER, "glyph": "●", "chip": "need you"},
@@ -101,7 +103,7 @@ class Row:
     session_id: str
     name: str
     cwd: str
-    kind: str  # "bg" | "tab" | "codex"
+    kind: str  # "bg" | "tab" | "codex" | "agy"
     pid: int
     group: str
     since: float  # epoch ms the timer counts from
@@ -277,6 +279,13 @@ def demo_rows() -> list[Row]:
                 latest=note if state == "working" else "", result=note if state == "done" else "")
         row.key, row.id, row.session_id, row.extra = f"codex:{key}", key, key, {"via": via}
         rows.append(row)
+    for key, name, group, mins, pid, note in (
+            ("agy-1", "add the yango_id API", "working", 0.4, 6161, "Re-fetch staging CMS promotional banners"),
+            ("agy-2", "check the e-shop lambdas", "done", 80, 0, "All 6 lambdas healthy; one cold start over 3s.")):
+        row = r(key, name, "code/api", group, mins, note, kind="agy", pid=pid,
+                state="working" if group == "working" else "done", result=note if group == "done" else "")
+        row.key, row.id, row.session_id = f"agy:{key}", key, key
+        rows.append(row)
     return sort_rows(rows)
 
 
@@ -309,6 +318,10 @@ def load_rows() -> list[Row]:
     try:
         rows += codex_rows(now)
     except Exception:  # Codex's files are its own internals: never let them take the board down
+        pass
+    try:
+        rows += agy_rows(now)
+    except Exception:  # so are Antigravity's
         pass
     return sort_rows(rows)
 
@@ -504,6 +517,175 @@ def codex_resume_command(row: Row) -> str:
     return f"cd {shlex.quote(row.cwd or str(HOME))} && codex resume {row.id}"
 
 
+# ── Antigravity (agy) ──────────────────────────────────────────────────────
+# Read only, never copied: agy keeps each chat whole (every step, thinking included) in its own
+# store, and opening one either moves its live tab or runs agy's own `agy --conversation <id>`,
+# which loads it from there. What the board reads:
+#   conversation_summaries.db  title, folder, run status, last change, per chat
+#   presence/<id>.lock         held open by the agy process running that chat (lsof: which are live)
+#   brain/<id>/…/transcript_full.jsonl   first ask, last reply, and a step waiting on an approval
+#   ~/.cmuxterm/antigravity-hook-sessions.json   the cmux tab a live chat runs in
+_agy_cache: dict[str, tuple[float, int, dict[str, Any]]] = {}
+AGY_BUSY = {"CASCADE_RUN_STATUS_RUNNING", "CASCADE_RUN_STATUS_BUSY", "CASCADE_RUN_STATUS_CANCELING"}
+
+
+def agy_live() -> dict[str, int]:
+    """Chat id -> pid of the agy process running it, from who holds its presence lock."""
+    locks = sorted((AGY / "presence").glob("*.lock"))
+    if not locks:
+        return {}
+    out = subprocess.run(["lsof", "-Fpn", "--", *map(str, locks)], capture_output=True, text=True, timeout=10)
+    live, pid = {}, 0
+    for line in out.stdout.splitlines():
+        if line.startswith("p"):
+            pid = int(line[1:]) if line[1:].isdigit() else 0
+        elif line.startswith("n") and pid:
+            live[Path(line[1:]).stem] = pid
+    return live
+
+
+def _agy_text(v: Any) -> str:
+    return _flat(v) if isinstance(v, str) else ""
+
+
+def agy_scan(cid: str) -> dict[str, Any]:
+    """First ask, last reply, latest step and whether a step waits on you, from the transcript."""
+    path = AGY / "brain" / cid / ".system_generated" / "logs" / "transcript_full.jsonl"
+    try:
+        st = path.stat()
+    except OSError:
+        return {}
+    hit = _agy_cache.get(cid)
+    if hit and hit[0] == st.st_mtime and hit[1] == st.st_size:
+        return hit[2]
+    info: dict[str, Any] = {"intent": "", "last": "", "step": "", "waiting": False, "at": st.st_mtime * 1000}
+    with path.open("rb") as f:
+        for _ in range(50):   # the first ask is the first user step
+            line = f.readline()
+            if not line:
+                break
+            if b'"USER_INPUT"' in line:
+                try:
+                    info["intent"] = _agy_text(json.loads(line).get("content"))
+                except Exception:
+                    pass
+                break
+        start = max(0, st.st_size - CODEX_TAIL)
+        f.seek(start)
+        lines = f.read().split(b"\n")[1 if start else 0:]
+    for line in lines:
+        try:
+            d = json.loads(line)
+        except Exception:
+            continue
+        status = _s(d.get("status"))
+        info["waiting"] = status in ("WAITING", "PENDING")   # the latest step decides
+        if d.get("type") == "PLANNER_RESPONSE" and d.get("content"):
+            info["last"] = _agy_text(d["content"])
+        calls = d.get("tool_calls") or []
+        if calls and isinstance(calls[0], dict):
+            args = calls[0].get("args") or {}
+            info["step"] = _agy_text(args.get("toolSummary")) or _s(calls[0].get("name"))
+    _agy_cache[cid] = (st.st_mtime, st.st_size, info)
+    return info
+
+
+def classify_agy(s: dict[str, Any], t: dict[str, Any], pid: int, tab: dict[str, Any], now: float) -> Row:
+    activity = max(_iso_ms(s["last_modified_time"]), t.get("at", 0))
+    busy = s["status"] in AGY_BUSY
+    if pid and t.get("waiting"):
+        group, note, since = "needs", "waiting for your approval" + (f" · {t['step']}" if t.get("step") else ""), activity
+    elif pid and busy:
+        group = "stuck" if now - activity > STUCK_MS else "working"
+        note = ("no progress · " if group == "stuck" else "") + (t.get("step") or "working")
+        since = activity
+    elif pid:
+        group, note, since = "idle", t.get("last") or "at its prompt", activity
+    else:
+        since = activity
+        group = "parked" if now - since > PARK_MS else "done"
+        note = t.get("last") or ("its turn never finished (agy closed mid-turn?)" if busy else "turn finished")
+    uris = s["workspace_uris"]
+    try:
+        cwd = _s((json.loads(uris) or [""])[0]).removeprefix("file://")
+    except Exception:
+        cwd = ""
+    return Row(
+        key=f"agy:{s['conversation_id']}", id=s["conversation_id"], session_id=s["conversation_id"],
+        name=_flat(s["title"]) or _flat(s["preview"])[:60] or (t.get("intent") or "")[:60] or "agy chat",
+        cwd=cwd or _s(tab.get("cwd")), kind="agy", pid=pid, group=group, since=since, note=note,
+        stamp=activity, state="working" if busy else "idle" if pid else "done",
+        latest=t.get("step", "") if busy else "", intent=t.get("intent", ""),
+        result=t.get("last", "") if not busy else "",
+        extra={"surface": _s(tab.get("surfaceId")), "workspace": _s(tab.get("workspaceId")), "tab_pid": tab.get("pid")},
+    )
+
+
+def agy_rows(now: float) -> list[Row]:
+    db = AGY / "conversation_summaries.db"
+    if not db.exists():
+        return []
+    import sqlite3
+    con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=2)
+    con.row_factory = sqlite3.Row
+    try:
+        # Top-level terminal chats only: subagents have a parent, and the IDE app's chats
+        # (app_data_dir antigravity) live in the editor.
+        found = [dict(x) for x in con.execute(
+            "SELECT conversation_id, title, preview, status, last_modified_time, workspace_uris "
+            "FROM conversation_summaries WHERE app_data_dir = 'antigravity-cli' "
+            "AND parent_conversation_id = '' AND nesting_depth = 0 AND killed = 0")]
+    finally:
+        con.close()
+    keep = {k.removeprefix("agy:") for k in (*_marks("pins"), *_marks(FOCUS))}
+    live = agy_live()
+    tabs = _read_json(HOME / ".cmuxterm" / "antigravity-hook-sessions.json").get("sessions") or {}
+    rows = []
+    for s in found:
+        cid = s["conversation_id"]
+        if now - _iso_ms(s["last_modified_time"]) > CODEX_DAYS * 86_400_000 and cid not in live and cid not in keep:
+            continue
+        pid, tab = live.get(cid, 0), tabs.get(cid) or {}
+        if pid and tab.get("pid") != pid:
+            tab = agy_env_tab(pid) or tab
+        row = classify_agy(s, agy_scan(cid), pid, tab, now)
+        if row.group != "parked" or cid in keep:
+            rows.append(row)
+    return rows
+
+
+_agy_env: dict[int, dict[str, Any]] = {}
+
+
+def agy_env_tab(pid: int) -> dict[str, Any]:
+    """The cmux tab of an agy process, from its environment. cmux's own record of it is written
+    on its first prompt, so a chat just resumed isn't in it yet. Cached per pid."""
+    if pid not in _agy_env:
+        out = subprocess.run(["ps", "-E", "-ww", "-o", "command=", "-p", str(pid)], capture_output=True, text=True, timeout=5)
+        env = dict(re.findall(r"\b(CMUX_SURFACE_ID|CMUX_WORKSPACE_ID)=([0-9A-Fa-f-]{36})\b", out.stdout))
+        _agy_env[pid] = ({"surfaceId": env["CMUX_SURFACE_ID"], "workspaceId": env.get("CMUX_WORKSPACE_ID", ""), "pid": pid}
+                         if env.get("CMUX_SURFACE_ID") else {})
+    return _agy_env[pid]
+
+
+def agy_resume_command(row: Row) -> str:
+    return f"cd {shlex.quote(row.cwd or str(HOME))} && agy --conversation {row.id}"
+
+
+def agy_tab(row: Row) -> tuple[str, str]:
+    """(surface, workspace) of the cmux tab a live agy chat runs in; empty when cmux doesn't
+    know it, or its record is of an earlier process (pid reused for another chat)."""
+    if row.kind != "agy" or not row.pid or row.extra.get("tab_pid") != row.pid:
+        return "", ""
+    return row.extra.get("surface", ""), row.extra.get("workspace", "")
+
+
+def agy_jump_hint(row: Row) -> str:
+    if not row.pid:
+        return f"agy --conversation {row.id[:8]}…"
+    return "jump to its tab" if agy_tab(row)[0] else "running in a terminal outside cmux"
+
+
 # ── formatting ─────────────────────────────────────────────────────────────
 def age(ms: float) -> str:
     sec = max(0, int(ms // 1000))
@@ -661,6 +843,8 @@ def _cmux(*args: str) -> subprocess.CompletedProcess[str]:
 def jump(row: Row) -> str:
     if DEMO:
         return f"demo mode · this would jump to {row.name}"
+    if row.kind == "agy":
+        return agy_jump(row)
     attach = f"claude attach {row.id}" if row.id else ""
     if not Path(CMUX).exists():
         return f"cmux not found · run: {attach}" if attach else f"pid {row.pid} in {row.cwd}"
@@ -686,6 +870,23 @@ def jump(row: Row) -> str:
             pass
     made = _cmux("new-workspace", "--name", title, "--cwd", row.cwd or str(HOME), "--command", attach, "--focus", "true")
     return f"Opened {row.name} in a new tab" if made.returncode == 0 else f"cmux: {made.stderr.strip()[:120]} · run: {attach}"
+
+
+def agy_jump(row: Row) -> str:
+    """A live agy chat: switch to its own tab. An exited one: resume it in a tab of its own."""
+    command = agy_resume_command(row)
+    if not Path(CMUX).exists():
+        return f"{row.name} runs as pid {row.pid}" if row.pid else f"run: {command}"
+    if row.pid:
+        tab, home = agy_tab(row)
+        if not tab:
+            return f"{row.name} runs outside cmux (pid {row.pid}): switch to its terminal"
+        a = _cmux("select-workspace", "--workspace", home)
+        b = _cmux("focus-panel", "--panel", tab, "--workspace", home)
+        return f"Jumped to {row.name}" if a.returncode == b.returncode == 0 else f"cmux: {(a.stderr or b.stderr).strip()[:120]}"
+    made = _cmux("new-workspace", "--name", f"agy · {row.name[:32]}", "--cwd", row.cwd or str(HOME),
+                 "--command", f"agy --conversation {row.id}", "--focus", "true")
+    return f"Resumed {row.name} in a new tab" if made.returncode == 0 else f"cmux: {made.stderr.strip()[:120]} · run: {command}"
 
 
 def cmux_notify(title: str, body: str) -> None:
@@ -1039,7 +1240,11 @@ class SideViewer:
         return self.show_command(f"claude attach {row.id}", row.key, row.name, focus)
 
     @_locked
-    def show_command(self, command: str, key: str, label: str, focus: bool) -> str:
+    def show_command(self, command: str, key: str, label: str, focus: bool, keep: bool = False) -> str:
+        """Run `command` in a column. keep: the command is the session itself (a resumed agy chat),
+        so a column replaced or closed later sends its tab to a workspace of its own instead of
+        closing it, which would end the process."""
+        extra = {"kind": "moved", "home": "", "label": label} if keep else {}
         self._prune()
         now = time.time()
         hit = next((sl for sl in self.slots if sl.get("key") == key and sl.get("surface")), None)
@@ -1058,7 +1263,7 @@ class SideViewer:
             if made.returncode != 0:
                 return f"cmux: {made.stderr.strip()[:120]}"
             surface = made.stdout.split()[1] if len(made.stdout.split()) > 1 else ""
-            slot = {"pane": self._pane_of(surface, tries=8), "surface": surface, "key": key, "used": now}
+            slot = {"pane": self._pane_of(surface, tries=8), "surface": surface, "key": key, "used": now, **extra}
             self.slots.append(slot)
             self._layout()
         else:
@@ -1075,7 +1280,7 @@ class SideViewer:
                 if made.returncode != 0:
                     return f"cmux: {made.stderr.strip()[:120]}"
                 surface = made.stdout.split()[1] if len(made.stdout.split()) > 1 else ""
-                slot = {"pane": pane, "surface": surface, "key": key, "used": now}
+                slot = {"pane": pane, "surface": surface, "key": key, "used": now, **extra}
                 self.slots.append(slot)
                 if focus and surface:
                     _cmux("focus-panel", "--panel", surface, "--workspace", self.workspace)
@@ -1090,7 +1295,7 @@ class SideViewer:
             old = dict(slot)
             slot.clear()
             slot.update(pane=old["pane"], surface=made.stdout.split()[1] if len(made.stdout.split()) > 1 else "",
-                        key=key, used=now)
+                        key=key, used=now, **extra)
             self._evict(old)
         if focus and slot.get("surface"):
             _cmux("focus-panel", "--panel", slot["surface"], "--workspace", self.workspace)
@@ -1115,10 +1320,15 @@ class SideViewer:
     def show_tab(self, row: Row, focus: bool) -> str | None:
         """Bring an interactive session's own cmux tab into a column (moved, not copied: the
         session can't run twice). None when cmux doesn't know where that tab is."""
-        sessions = _read_json(HOME / ".cmuxterm" / "claude-hook-sessions.json").get("sessions") or {}
-        own = sessions.get(row.session_id) or {}
-        tab, home = _s(own.get("surfaceId")), _s(own.get("workspaceId"))
-        if not tab or not row.pid or own.get("pid") != row.pid:
+        if row.kind == "agy":
+            tab, home = agy_tab(row)
+        else:
+            sessions = _read_json(HOME / ".cmuxterm" / "claude-hook-sessions.json").get("sessions") or {}
+            own = sessions.get(row.session_id) or {}
+            tab, home = _s(own.get("surfaceId")), _s(own.get("workspaceId"))
+            if own.get("pid") != row.pid:
+                tab = ""
+        if not tab or not row.pid:
             return None
         self._prune()
         now = time.time()
@@ -1168,6 +1378,9 @@ class SideViewer:
         resume a finished terminal Codex session. None for one that can't go in a column."""
         if row.kind == "codex":
             return self.show_command(codex_resume_command(row), row.key, row.name, focus) if codex_resumable(row) else None
+        if row.kind == "agy" and not row.pid:
+            # Exited: agy resumes it from its own store. Never while it runs: two writers on one chat.
+            return self.show_command(agy_resume_command(row), row.key, row.name, focus, keep=True)
         return self.show(row, focus) if row.kind == "bg" and row.id else self.show_tab(row, focus)
 
     def _room(self) -> bool:
@@ -1234,6 +1447,8 @@ class SideViewer:
         msg = self.open_row(row, focus=False)
         if msg is None and row.kind == "codex":
             return f"{row.name}: {codex_jump_hint(row)}, it can't be held in a column"
+        if msg is None and row.kind == "agy":
+            return f"{row.name}: {agy_jump_hint(row)}, it can't be held in a column"
         if msg is None:
             return f"{row.name}: cmux doesn't know which tab it runs in, so it can't be moved into a column"
         slot = self.slot_of(row.key)
@@ -1300,6 +1515,7 @@ class Board(App[None]):
         Binding("c", "new_session", "new"),
         Binding("C", "new_in_folder", "new in folder"),
         Binding("X", "new_codex", "new codex", show=False),
+        Binding("A", "new_agy", "new agy", show=False),
         Binding("a", "archive", "archive"),
         Binding("f", "pin", "pin/unpin"),
         Binding("z", "undo_archive", "undo archive", show=False),
@@ -1526,6 +1742,8 @@ class Board(App[None]):
             name.append("   interactive", style=ACCENT)
         elif r.kind == "codex":
             name.append("   codex" + (" cli" if r.extra.get("via") == "cli" else ""), style=CODEX_TAG)
+        elif r.kind == "agy":
+            name.append("   agy", style=AGY_TAG)
         slot = self.side.slot_of(r.key) if self.side.available else None
         if slot is not None:
             name.append("   ◨ held" if slot.get("held") else "   ◨ open", style=f"bold {ACCENT}" if slot.get("held") else FAINT)
@@ -1744,6 +1962,10 @@ class Board(App[None]):
             facts.add_row("session", f"Codex {'app thread' if app else 'terminal session'} {r.id}")
             facts.add_row("process", "in the Codex app · Enter opens it there" if app else
                           "mid-turn in its own terminal" if r.state == "working" else "between turns · Enter resumes it")
+        elif r.kind == "agy":
+            facts.add_row("session", f"Antigravity chat {r.id}")
+            facts.add_row("process", f"running · pid {r.pid}" + (" · Enter brings its tab here" if agy_tab(r)[0] else "")
+                          if r.pid else "not running · Enter resumes it (agy --conversation)")
         else:
             facts.add_row("session", f"background job {r.id}" if r.kind == "bg" else "interactive tab")
             facts.add_row("process", f"running · pid {r.pid}" if r.pid else "not running · Enter resumes it")
@@ -1777,6 +1999,8 @@ class Board(App[None]):
             hint.append("peek", style=DIM)
         elif r.kind == "codex":
             hint.append(codex_jump_hint(r), style=DIM)
+        elif r.kind == "agy":
+            hint.append(agy_jump_hint(r), style=DIM)
         else:
             hint.append("jump to its tab" if Path(CMUX).exists() else f"claude attach {r.id}", style=DIM)
         if r.kind == "bg" and r.state in ARCHIVABLE:
@@ -1828,6 +2052,8 @@ class Board(App[None]):
     def opens_on_side(self, r: Row) -> bool:
         if r.kind == "codex":
             return self.side.available and codex_resumable(r)
+        if r.kind == "agy":
+            return self.side.available and (not r.pid or bool(agy_tab(r)[0]))
         return self.side.available and (r.kind == "bg" and bool(r.id) or r.kind == "tab" and bool(r.pid))
 
     @work(thread=True, exclusive=True, group="jump")
@@ -1856,6 +2082,9 @@ class Board(App[None]):
             return
         if r.kind == "codex":
             self.notify(f"{r.name} is a Codex thread: archive it in Codex  ·  h hides it here", severity="warning", timeout=4)
+            return
+        if r.kind == "agy":
+            self.notify(f"{r.name} is an Antigravity chat: agy keeps it  ·  h hides it here", severity="warning", timeout=4)
             return
         if r.kind != "bg" or not r.id:
             self.notify(f"{r.name} is an interactive tab: close its tab to end it", severity="warning", timeout=4)
@@ -1971,6 +2200,9 @@ class Board(App[None]):
             return
         if r.kind == "codex":
             self.notify(f"{r.name} is a Codex thread: Codex keeps it, closing a tab doesn't lose it", timeout=3)
+            return
+        if r.kind == "agy":
+            self.notify(f"{r.name} is an Antigravity chat: agy keeps it, ⏎ resumes it after its tab closes", timeout=3)
             return
         if r.kind != "tab":
             self.notify(f"{r.name} is already a background session on the board", timeout=3)
@@ -2111,6 +2343,7 @@ class Board(App[None]):
             "k keep an interactive session (so closing its tab can't end it)\n"
             "c new session here (opens beside the board)   C new session in any folder (creates it)\n"
             "X new Codex session here   codex rows: ⏎ opens an app thread in the Codex app\n"
+            "A new Antigravity (agy) session here   agy rows: ⏎ brings its tab here, or resumes it\n"
             "a archive · z undo   f pin · unpin\n"
             "h hide · u unhide\n"
             "g by folder / by status   i info panel   / filter\n"
@@ -2160,6 +2393,34 @@ class Board(App[None]):
         elif Path(CMUX).exists():
             made = _cmux("new-workspace", "--name", label, "--cwd", cwd, "--command", "codex", "--focus", "true")
             msg = "Codex opened in a new tab" if made.returncode == 0 else f"cmux: {made.stderr.strip()[:100]} · run: {command}"
+        else:
+            msg = f"run: {command}"
+        self.call_from_thread(self.notify, msg + "  ·  it joins the board after its first prompt", timeout=5)
+
+    def action_new_agy(self) -> None:
+        """Start a terminal Antigravity session in the selected session's folder, beside the
+        board. It joins the board (tagged agy) once its first prompt is sent."""
+        r = self.current()
+        if r is None or not r.cwd:
+            self.notify("Pick a session first: the agy session starts in its folder", timeout=3)
+            return
+        if DEMO:
+            self.notify(f"demo mode · this would start agy in {short_folder(r.cwd)}", timeout=3)
+            return
+        self.run_new_agy(r.cwd)
+
+    @work(thread=True, group="new")
+    def run_new_agy(self, cwd: str) -> None:
+        command = f"cd {shlex.quote(cwd)} && agy"
+        label = f"agy in {short_folder(cwd)}"
+        if self.side.available:
+            msg = self.side.show_command(command, f"agy-new:{time.time()}", label, focus=True, keep=True)
+            if "opened" not in msg:   # no pane beside the board: a tab of its own
+                made = _cmux("new-workspace", "--name", label, "--cwd", cwd, "--command", "agy", "--focus", "true")
+                msg = "agy opened in a new tab" if made.returncode == 0 else f"{msg} · run: {command}"
+        elif Path(CMUX).exists():
+            made = _cmux("new-workspace", "--name", label, "--cwd", cwd, "--command", "agy", "--focus", "true")
+            msg = "agy opened in a new tab" if made.returncode == 0 else f"cmux: {made.stderr.strip()[:100]} · run: {command}"
         else:
             msg = f"run: {command}"
         self.call_from_thread(self.notify, msg + "  ·  it joins the board after its first prompt", timeout=5)
