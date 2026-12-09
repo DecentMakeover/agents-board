@@ -42,6 +42,7 @@ Keys on the full-screen board:
 | `x` | close the session columns (the sessions keep running) |
 | `i` | show the info panel: full question, suggested reply, original ask (remembered) |
 | `g` | group by folder instead of by status (remembered) |
+| `]` / `[` | jump to the first session of the next / previous folder (or status section); wraps at the ends |
 | `c` | start a new session in the selected session's folder, opened beside the board |
 | `C` | start a new session in any folder you type (a new folder is created); tab completes |
 | `X` | start a terminal Codex session in the selected session's folder, beside the board |

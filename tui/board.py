@@ -1558,6 +1558,8 @@ class Board(App[None]):
         Binding("w", "focus_toggle", "focus"),
         Binding("o", "open_focus", "open focus"),
         Binding("4", "toggle_grid", "2x2 grid", show=False),
+        Binding("right_square_bracket", "next_section", "next folder"),
+        Binding("left_square_bracket", "prev_section", "prev folder", show=False),
         Binding("slash", "filter", "filter"),
         Binding("question_mark", "keys", "keys"),
         Binding("space", "peek", "peek", show=False),
@@ -2354,6 +2356,44 @@ class Board(App[None]):
     def action_cursor_up(self) -> None:
         self.query_one("#list", OptionList).action_cursor_up()
 
+    def _jump_section(self, step: int) -> None:
+        """Move to the first session of the next (step=1) or previous (step=-1) folder or section."""
+        ol = self.query_one("#list", OptionList)
+        n = ol.option_count
+        heads = [i for i in range(n) if (ol.get_option_at_index(i).id or "").startswith("hdr:")]
+        if not heads:
+            return
+        cur = ol.highlighted if ol.highlighted is not None else -1
+
+        def first_row(h: int) -> int | None:
+            for i in range(h + 1, n):
+                o = ol.get_option_at_index(i)
+                if (o.id or "").startswith("hdr:"):
+                    return None
+                if not o.disabled:
+                    return i
+            return None
+
+        targets = [t for t in (first_row(h) for h in heads) if t is not None]
+        if not targets:
+            return
+        if step > 0:
+            later = [t for t in targets if t > cur]
+            dest = later[0] if later else targets[0]          # wrap to the top
+        else:
+            earlier = [t for t in targets if t < cur]
+            dest = earlier[-1] if earlier else targets[-1]    # wrap to the bottom
+        ol.highlighted = dest
+        # Put the folder at the top of the screen with its header band visible, not just its first row.
+        ol.scroll_to_highlight(top=True)
+        self.call_after_refresh(lambda: ol.scroll_relative(y=-4, animate=False))
+
+    def action_next_section(self) -> None:
+        self._jump_section(1)
+
+    def action_prev_section(self) -> None:
+        self._jump_section(-1)
+
     def action_pin(self) -> None:
         r = self.current()
         if r is None:
@@ -2380,7 +2420,7 @@ class Board(App[None]):
             "A new Antigravity (agy) session here   agy rows: ⏎ brings its tab here, or resumes it\n"
             "a archive · z undo   f pin · unpin\n"
             "h hide · u unhide\n"
-            "g by folder / by status   i info panel   / filter\n"
+            "g by folder / by status   ] next folder · [ previous   i info panel   / filter\n"
             "p parked   d all done   n alerts   r refresh   q quit",
             title="keys", timeout=12,
         )
@@ -2616,6 +2656,33 @@ async def _selftest() -> None:
             await pilot.press("C", "escape")
             assert not box.has_class("on"), "esc did not close the folder box"
         assert folder_path("x", "/a/b") == Path("/a/b/x") and folder_path("~/y", "/a") == HOME / "y"
+
+        # ] and [ jump to the first session of the next / previous folder, wrapping at the ends.
+        app.by_folder = True
+        app.render_list()
+        await pilot.pause(0.1)
+        ol = app.query_one("#list", OptionList)
+        opts = ol._options
+        firsts = []
+        for h, o in enumerate(opts):
+            if (o.id or "").startswith("hdr:"):
+                for i in range(h + 1, len(opts)):
+                    if (opts[i].id or "").startswith("hdr:"):
+                        break
+                    if not opts[i].disabled:
+                        firsts.append(i)
+                        break
+        assert len(firsts) >= 2, f"demo needs two folders to test ] / [ ({firsts})"
+        ol.focus()
+        ol.highlighted = firsts[0]
+        await pilot.press("right_square_bracket")
+        assert ol.highlighted == firsts[1], f"] went to {ol.highlighted}, wanted {firsts[1]}"
+        await pilot.press("left_square_bracket")
+        assert ol.highlighted == firsts[0], f"[ went to {ol.highlighted}, wanted {firsts[0]}"
+        await pilot.press("left_square_bracket")
+        assert ol.highlighted == firsts[-1], "[ on the first folder did not wrap to the last"
+        await pilot.press("right_square_bracket")
+        assert ol.highlighted == firsts[0], "] on the last folder did not wrap to the first"
 
 
 if __name__ == "__main__":
