@@ -42,8 +42,11 @@ Keys on the full-screen board:
 | `x` | close the session columns (the sessions keep running) |
 | `i` | show the info panel: full question, suggested reply, original ask (remembered) |
 | `g` | group by folder instead of by status (remembered) |
+| `]` / `[` | jump to the first session of the next / previous folder (or status section); wraps at the ends |
 | `c` | start a new session in the selected session's folder, opened beside the board |
 | `C` | start a new session in any folder you type (a new folder is created); tab completes |
+| `X` | start a terminal Codex session in the selected session's folder, beside the board |
+| `A` | start a terminal Antigravity (`agy`) session in the selected session's folder, beside the board |
 | `/` | filter by name, folder or question; `esc` clears |
 | `a` / `z` | archive the selected session / undo the last archive (see below) |
 | `f` | pin / unpin: keep a session in the Pinned section at the top |
@@ -51,8 +54,8 @@ Keys on the full-screen board:
 | `o` | open every Focus session beside the board at once |
 | `4` | two session columns, or a 2x2 grid of four (remembered) |
 | `h` / `u` | hide a session until its state changes / unhide all |
-| `p` | show parked sessions |
-| `d` | show every finished session, not just the latest 8 |
+| `p` | show parked sessions (remembered; when off, each folder says how many are hidden) |
+| `d` | show every finished session, not just the latest 8 (remembered) |
 | `n` | alerts on/off |
 | `r` / `q` | refresh now / quit |
 
@@ -65,12 +68,37 @@ session is in (opening it first if needed): other sessions then only use the oth
 task can stay in view while you work through the rest; `l` on it again releases it. Rows open in a
 column are tagged ◨ open, the held one ◨ held. Closing or
 replacing a column only detaches: the session keeps running. A session marked *asleep* (its process
-has exited) resumes when attached.
+has exited) resumes when attached. A pane beside the board that shows a `claude attach` view counts
+as a column even if the board lost track of it (after a cmux restart, or an attach typed by hand), so a
+new session replaces it instead of piling up as an extra tab.
 
 Interactive sessions (the ones marked `tab`) open in a column too: their own cmux tab is *moved* into
 the column (a session can't run in two places), and when the column is replaced, released or closed
 the tab goes back to its own workspace, still running. Without cmux, the board tells you the
 `claude attach <id>` to run.
+
+**Codex sessions.** Codex threads are on the full-screen board too (not the compact pane), tagged `codex` (a Codex app thread) or
+`codex cli` (a terminal `codex` session). Codex has no list of running sessions, so the board reads
+their transcripts in `~/.codex/sessions/`: a turn in progress is *working* (or *stuck* after 15 quiet
+minutes), a finished one is *done* with Codex's last reply as its note, and one you stopped says so.
+Subagent threads, `codex exec` runs and scheduled automation runs that chose not to notify are left
+out. The Codex app holds many quick one-off threads, so a Codex thread older than 2 days leaves the
+board unless it is pinned or in Focus. `⏎` opens an app thread in the Codex app, on that thread;
+a terminal session between turns resumes in a column (`codex resume <id>`). Archive and keep are
+Claude-only. Codex sessions never show *needs you*: a pending Codex approval isn't in its transcript, so
+the board can't see it.
+
+**Antigravity sessions.** Antigravity CLI (`agy`) chats are on the full-screen board too, tagged `agy`.
+The board only reads them and never copies or stores a chat: agy keeps each one whole (every step,
+thinking included) in its own store. A chat whose `agy` is running shows as *working*, *stuck*, *idle* at its
+prompt, or *needs you* when its latest step waits on an approval. One whose process has exited is *done*
+with its last reply as the note, and *parked* after 2 days. `⏎` on a running chat moves its own cmux tab
+into a column, the way interactive Claude tabs move, and it goes back home when the column is replaced.
+`⏎` on an exited chat resumes it in a column with agy's own `agy --conversation <id>`, which reloads
+the chat from agy's store. A running chat is never resumed a second time: two writers on one chat
+would clash. Replacing or closing a column that runs agy sends its tab to a workspace of its own and
+never closes it, because closing it would end the process. Subagent chats and the Antigravity editor's
+chats are left out. Archive and keep are Claude-only.
 
 **Interactive sessions.** A session started by typing `claude` in a terminal is *interactive*: it
 lives in that tab and ends when the tab closes, so it leaves the board. Those rows are tagged
@@ -156,7 +184,12 @@ Every 5 seconds (10 for the pane, and only while it is open) it reads:
 - `~/.claude/jobs/<id>/state.json`: what a background job is asking, its suggested reply,
   whether it has background tasks in flight, and when it last changed;
 - `~/.claude/sessions/<pid>.json` and the transcript's modification time: when a session last did
-  anything, which is what tells *stuck* from *busy*.
+  anything, which is what tells *stuck* from *busy*;
+- `~/.codex/sessions/**/rollout-*.jsonl` and `~/.codex/session_index.jsonl`: Codex threads, their names
+  and where their latest turn stands;
+- `~/.gemini/antigravity-cli/conversation_summaries.db` (read-only), `presence/<id>.lock` (via `lsof`: which
+  chats an `agy` process is running) and `brain/<id>/.system_generated/logs/transcript_full.jsonl`:
+  Antigravity chats, plus `~/.cmuxterm/antigravity-hook-sessions.json` for the cmux tab each runs in.
 
 It makes no model calls and sends nothing anywhere. Hidden rows and alert de-duplication are kept
 in `~/.claude/agents-board/`.
