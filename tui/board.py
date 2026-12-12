@@ -52,6 +52,8 @@ CODEX_DAYS = 14          # Codex threads touched in the last 14 days are listed 
 CODEX_TAIL = 512_000     # bytes read from the end of a Codex transcript to find its latest turn
 CODEX_SOURCES = {"vscode": "app", "cli": "cli"}   # the Codex app's threads and terminal `codex`; not `codex exec` or subagents
 AGY = Path(os.environ.get("AGY_HOME") or HOME / ".gemini" / "antigravity-cli")   # Antigravity CLI (`agy`)
+PI = Path(os.environ.get("PI_CODING_AGENT_DIR") or HOME / ".pi" / "agent")   # Pi coding agent (`pi`)
+PI_SESSIONS = Path(os.environ.get("PI_CODING_AGENT_SESSION_DIR") or PI / "sessions")
 STUCK_MS = 15 * 60_000
 PARK_MS = 2 * 86_400_000
 DONE_SHOWN = 8
@@ -83,6 +85,7 @@ RED_SOFT = "#a35a5a"
 BLUE = "#7f9cc9"     # done: its own calm colour, not faded out
 CODEX_TAG = "#6fc7d6"  # the tag on a Codex row
 AGY_TAG = "#8fb8ff"    # the tag on an Antigravity row
+PI_TAG = "#f0a6ca"     # the tag on a Pi row
 
 GROUPS: dict[str, dict[str, str]] = {
     "needs": {"title": "NEEDS YOU", "color": AMBER, "glyph": "●", "chip": "need you"},
@@ -103,7 +106,7 @@ class Row:
     session_id: str
     name: str
     cwd: str
-    kind: str  # "bg" | "tab" | "codex" | "agy"
+    kind: str  # "bg" | "tab" | "codex" | "agy" | "pi"
     pid: int
     group: str
     since: float  # epoch ms the timer counts from
@@ -286,6 +289,10 @@ def demo_rows() -> list[Row]:
                 state="working" if group == "working" else "done", result=note if group == "done" else "")
         row.key, row.id, row.session_id = f"agy:{key}", key, key
         rows.append(row)
+    row = r("pi-1", "tidy the ETL logging", "code/pipeline", "idle", 9, "Logging now goes through one helper; 3 call sites left.",
+            kind="pi", pid=7171, state="idle")
+    row.key, row.id, row.session_id = "pi:pi-1", "pi-1", "pi-1"
+    rows.append(row)
     return sort_rows(rows)
 
 
@@ -322,6 +329,10 @@ def load_rows() -> list[Row]:
     try:
         rows += agy_rows(now)
     except Exception:  # so are Antigravity's
+        pass
+    try:
+        rows += pi_rows(now)
+    except Exception:  # and Pi's
         pass
     return sort_rows(rows)
 
@@ -689,18 +700,224 @@ def agy_resume_command(row: Row) -> str:
     return f"cd {shlex.quote(row.cwd or str(HOME))} && agy --conversation {row.id}"
 
 
-def agy_tab(row: Row) -> tuple[str, str]:
-    """(surface, workspace) of the cmux tab a live agy chat runs in; empty when cmux doesn't
-    know it, or its record is of an earlier process (pid reused for another chat)."""
-    if row.kind != "agy" or not row.pid or row.extra.get("tab_pid") != row.pid:
+# ── Pi ─────────────────────────────────────────────────────────────────────
+# Read only, never copied: Pi keeps each session whole in its own file, and opening one either
+# moves its live tab or runs Pi's own `pi --session <file>`, which loads it from there. A session
+# file can run to gigabytes, so only its start and its last CODEX_TAIL bytes are read. What the
+# board reads:
+#   ~/.pi/agent/sessions/<folder>/<time>_<id>.jsonl   its folder, name, first ask, last reply
+#                                                     and where its latest turn stands
+#   ~/.cmuxterm/pi-hook-sessions.json                 which pi process runs it, and its cmux tab
+# Pi run outside cmux has no such record, so it shows as not running.
+_pi_cache: dict[str, tuple[float, int, dict[str, Any]]] = {}
+PI_HEAD = 1_000_000   # bytes read from the start of a session file for its first ask and name
+
+
+def _pi_text(content: Any) -> str:
+    if isinstance(content, str):
+        return _flat(content)
+    if isinstance(content, list):
+        return _flat(" ".join(_s(b.get("text")) for b in content if isinstance(b, dict) and b.get("type") == "text"))
+    return ""
+
+
+def _pi_step(content: Any) -> str:
+    """What a reply's last tool call does: `bash: git status`."""
+    calls = [b for b in content if isinstance(b, dict) and b.get("type") == "toolCall"] if isinstance(content, list) else []
+    if not calls:
+        return ""
+    name, args = _s(calls[-1].get("name")) or "tool", calls[-1].get("arguments")
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except Exception:
+            args = {}
+    what = next((_flat(_s(args.get(k))) for k in ("command", "path", "file_path", "pattern", "query", "action")
+                 if isinstance(args, dict) and _s(args.get(k))), "")
+    return f"{name}: {what[:90]}" if what else name
+
+
+def _pi_lines(chunk: bytes, partial_start: bool) -> list[dict[str, Any]]:
+    lines = chunk.split(b"\n")
+    if partial_start:
+        lines = lines[1:]     # began mid-line
+    out = []
+    for line in lines:
+        try:
+            d = json.loads(line)
+        except Exception:
+            continue          # the cut-off last line of a head read, or a blank one
+        if isinstance(d, dict):
+            out.append(d)
+    return out
+
+
+def pi_scan(path: Path) -> dict[str, Any] | None:
+    """One Pi session file: id, folder, name, first ask, last reply, latest step and how its
+    latest turn ended. None for a file that isn't a session or has no ask yet."""
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    hit = _pi_cache.get(str(path))
+    if hit and hit[0] == st.st_mtime and hit[1] == st.st_size:
+        return hit[2] or None
+    with path.open("rb") as f:
+        head = _pi_lines(f.read(PI_HEAD), False)
+        if st.st_size <= PI_HEAD:
+            tail = head   # the head read was the whole file
+        else:
+            start = max(0, st.st_size - CODEX_TAIL)
+            f.seek(start)
+            tail = _pi_lines(f.read(), start > 0)
+    info: dict[str, Any] = {}
+    meta = head[0] if head else {}
+    if meta.get("type") == "session" and meta.get("id"):
+        info = {"id": _s(meta["id"]), "cwd": _s(meta.get("cwd")), "path": str(path), "at": st.st_mtime * 1000,
+                "name": "", "intent": "", "last": "", "step": "", "turn": "", "error": ""}
+        for d in head:
+            m = d.get("message") if d.get("type") == "message" else None
+            if d.get("type") == "session_info" and _s(d.get("name")):
+                info["name"] = _flat(d["name"])
+            elif isinstance(m, dict) and m.get("role") == "user" and not info["intent"]:
+                info["intent"] = _pi_text(m.get("content"))
+        for d in tail:
+            if d.get("type") == "session_info" and _s(d.get("name")):
+                info["name"] = _flat(d["name"])   # the latest name wins: renames
+            m = d.get("message") if d.get("type") == "message" else None
+            if not isinstance(m, dict):
+                continue
+            role = m.get("role")
+            if role == "assistant":
+                stop = _s(m.get("stopReason"))
+                # toolUse: a tool runs now (its result comes next); stop / aborted / error end the turn
+                info["turn"] = "working" if stop == "toolUse" else stop or "stop"
+                info["error"] = _flat(_s(m.get("errorMessage"))) if stop == "error" else ""
+                info["last"] = _pi_text(m.get("content")) or info["last"]
+                info["step"] = _pi_step(m.get("content")) or info["step"]
+            elif role in ("user", "toolResult"):
+                info["turn"] = "working"   # the model's turn to answer
+        if not info["intent"]:
+            info = {}
+    _pi_cache[str(path)] = (st.st_mtime, st.st_size, info)
+    return info or None
+
+
+def pi_live() -> dict[str, dict[str, Any]]:
+    """Session id -> cmux's record of the pi process running it. A record counts only while its
+    pid is still that pi process (same start time: pids get reused), and one pi process that
+    switched sessions (/new, /resume) counts for its newest record only."""
+    recs = _read_json(HOME / ".cmuxterm" / "pi-hook-sessions.json").get("sessions") or {}
+    newest: dict[int, tuple[str, dict[str, Any]]] = {}
+    for sid, rec in recs.items():
+        pid = rec.get("pid") if isinstance(rec, dict) else None
+        if isinstance(pid, int) and pid > 0 and (
+                pid not in newest or float(rec.get("updatedAt") or 0) > float(newest[pid][1].get("updatedAt") or 0)):
+            newest[pid] = (sid, rec)
+    if not newest:
+        return {}
+    out = subprocess.run(["ps", "-o", "pid=,lstart=,comm=", "-p", ",".join(map(str, newest))],
+                         capture_output=True, text=True, timeout=5)
+    live = {}
+    for line in out.stdout.splitlines():
+        parts = line.split()
+        if len(parts) < 7 or not parts[0].isdigit() or int(parts[0]) not in newest:
+            continue
+        sid, rec = newest[int(parts[0])]
+        try:
+            started = time.mktime(time.strptime(" ".join(parts[1:6]), "%a %b %d %H:%M:%S %Y"))
+        except ValueError:
+            continue
+        if Path(parts[6]).name == "pi" and abs(started - float(rec.get("pidStartSeconds") or 0)) <= 2:
+            live[sid] = rec
+    return live
+
+
+def classify_pi(c: dict[str, Any], rec: dict[str, Any], now: float) -> Row:
+    pid = rec.get("pid", 0) if rec else 0
+    activity, turn = c["at"], c["turn"]
+    busy = turn == "working"
+    state = "working" if busy else "failed" if turn == "error" else "idle" if pid else "done"
+    if pid and busy:
+        group = "stuck" if now - activity > STUCK_MS else "working"
+        note = ("no progress · " if group == "stuck" else "") + (c["step"] or "working")
+    elif pid and turn == "error":
+        group, note = "needs", f"its last turn failed · {c['error'] or 'error'}"
+    elif pid:
+        group = "idle"
+        note = c["last"] or ("stopped mid-turn · at its prompt" if turn == "aborted" else "at its prompt")
+    else:
+        group = "parked" if now - activity > PARK_MS else "done"
+        note = (c["last"] if turn == "stop" and c["last"] else
+                "its turn never finished (pi closed mid-turn?)" if busy else
+                f"failed · {c['error'] or 'error'}" if turn == "error" else
+                "stopped mid-turn" if turn == "aborted" else c["last"] or "turn finished")
+    return Row(
+        key=f"pi:{c['id']}", id=c["id"], session_id=c["id"],
+        name=c["name"] or c["intent"][:60] or "pi session",
+        cwd=c["cwd"] or _s(rec.get("cwd") if rec else ""), kind="pi", pid=pid, group=group, since=activity,
+        note=note, stamp=activity, state=state, latest=c["step"] if busy else "", intent=c["intent"],
+        result=c["last"] if not busy else "",
+        extra={"surface": _s(rec.get("surfaceId")) if rec else "", "workspace": _s(rec.get("workspaceId")) if rec else "",
+               "tab_pid": pid, "path": c["path"]},
+    )
+
+
+def pi_rows(now: float) -> list[Row]:
+    if not PI_SESSIONS.is_dir():
+        return []
+    keep = {k.removeprefix("pi:") for k in (*_marks("pins"), *_marks(FOCUS))}
+    live = pi_live()
+    rows = []
+    for path in PI_SESSIONS.glob("*/*.jsonl"):
+        sid = path.stem.split("_", 1)[-1]   # <time>_<id>.jsonl
+        try:
+            recent = now - path.stat().st_mtime * 1000 < CODEX_DAYS * 86_400_000
+        except OSError:
+            continue
+        if not (recent or sid in live or sid in keep):
+            continue
+        c = pi_scan(path)
+        if c is None:
+            continue
+        row = classify_pi(c, live.get(c["id"]) or {}, now)
+        if row.group != "parked" or c["id"] in keep:
+            rows.append(row)
+    return rows
+
+
+def pi_resume_command(row: Row) -> str:
+    return f"cd {shlex.quote(row.cwd or str(HOME))} && {cli_resume_args(row)}"
+
+
+# ── agy and pi: terminal chats with a tab of their own ─────────────────────
+TAB_CLIS = ("agy", "pi")
+CLI_NAMES = {"agy": "Antigravity chat", "pi": "Pi session"}
+
+
+def cli_resume_args(row: Row) -> str:
+    """The command that resumes an exited agy chat or pi session from its own store."""
+    if row.kind == "pi":
+        return f"pi --session {shlex.quote(row.extra.get('path') or row.id)}"
+    return f"agy --conversation {row.id}"
+
+
+def cli_resume_command(row: Row) -> str:
+    return pi_resume_command(row) if row.kind == "pi" else agy_resume_command(row)
+
+
+def cli_tab(row: Row) -> tuple[str, str]:
+    """(surface, workspace) of the cmux tab a live agy chat or pi session runs in; empty when
+    cmux doesn't know it, or its record is of an earlier process (pid reused for another chat)."""
+    if row.kind not in TAB_CLIS or not row.pid or row.extra.get("tab_pid") != row.pid:
         return "", ""
     return row.extra.get("surface", ""), row.extra.get("workspace", "")
 
 
-def agy_jump_hint(row: Row) -> str:
+def cli_jump_hint(row: Row) -> str:
     if not row.pid:
-        return f"agy --conversation {row.id[:8]}…"
-    return "jump to its tab" if agy_tab(row)[0] else "running in a terminal outside cmux"
+        return f"pi --session {row.id[:8]}…" if row.kind == "pi" else f"agy --conversation {row.id[:8]}…"
+    return "jump to its tab" if cli_tab(row)[0] else "running in a terminal outside cmux"
 
 
 # ── formatting ─────────────────────────────────────────────────────────────
@@ -860,8 +1077,8 @@ def _cmux(*args: str) -> subprocess.CompletedProcess[str]:
 def jump(row: Row) -> str:
     if DEMO:
         return f"demo mode · this would jump to {row.name}"
-    if row.kind == "agy":
-        return agy_jump(row)
+    if row.kind in TAB_CLIS:
+        return cli_jump(row)
     attach = f"claude attach {row.id}" if row.id else ""
     if not Path(CMUX).exists():
         return f"cmux not found · run: {attach}" if attach else f"pid {row.pid} in {row.cwd}"
@@ -889,20 +1106,21 @@ def jump(row: Row) -> str:
     return f"Opened {row.name} in a new tab" if made.returncode == 0 else f"cmux: {made.stderr.strip()[:120]} · run: {attach}"
 
 
-def agy_jump(row: Row) -> str:
-    """A live agy chat: switch to its own tab. An exited one: resume it in a tab of its own."""
-    command = agy_resume_command(row)
+def cli_jump(row: Row) -> str:
+    """A live agy chat or pi session: switch to its own tab. An exited one: resume it in a tab
+    of its own."""
+    command = cli_resume_command(row)
     if not Path(CMUX).exists():
         return f"{row.name} runs as pid {row.pid}" if row.pid else f"run: {command}"
     if row.pid:
-        tab, home = agy_tab(row)
+        tab, home = cli_tab(row)
         if not tab:
             return f"{row.name} runs outside cmux (pid {row.pid}): switch to its terminal"
         a = _cmux("select-workspace", "--workspace", home)
         b = _cmux("focus-panel", "--panel", tab, "--workspace", home)
         return f"Jumped to {row.name}" if a.returncode == b.returncode == 0 else f"cmux: {(a.stderr or b.stderr).strip()[:120]}"
-    made = _cmux("new-workspace", "--name", f"agy · {row.name[:32]}", "--cwd", row.cwd or str(HOME),
-                 "--command", f"agy --conversation {row.id}", "--focus", "true")
+    made = _cmux("new-workspace", "--name", f"{row.kind} · {row.name[:32]}", "--cwd", row.cwd or str(HOME),
+                 "--command", cli_resume_args(row), "--focus", "true")
     return f"Resumed {row.name} in a new tab" if made.returncode == 0 else f"cmux: {made.stderr.strip()[:120]} · run: {command}"
 
 
@@ -1354,8 +1572,8 @@ class SideViewer:
     def show_tab(self, row: Row, focus: bool) -> str | None:
         """Bring an interactive session's own cmux tab into a column (moved, not copied: the
         session can't run twice). None when cmux doesn't know where that tab is."""
-        if row.kind == "agy":
-            tab, home = agy_tab(row)
+        if row.kind in TAB_CLIS:
+            tab, home = cli_tab(row)
         else:
             sessions = _read_json(HOME / ".cmuxterm" / "claude-hook-sessions.json").get("sessions") or {}
             own = sessions.get(row.session_id) or {}
@@ -1412,9 +1630,9 @@ class SideViewer:
         resume a finished terminal Codex session. None for one that can't go in a column."""
         if row.kind == "codex":
             return self.show_command(codex_resume_command(row), row.key, row.name, focus) if codex_resumable(row) else None
-        if row.kind == "agy" and not row.pid:
-            # Exited: agy resumes it from its own store. Never while it runs: two writers on one chat.
-            return self.show_command(agy_resume_command(row), row.key, row.name, focus, keep=True)
+        if row.kind in TAB_CLIS and not row.pid:
+            # Exited: agy / pi resumes it from its own store. Never while it runs: two writers on one chat.
+            return self.show_command(cli_resume_command(row), row.key, row.name, focus, keep=True)
         return self.show(row, focus) if row.kind == "bg" and row.id else self.show_tab(row, focus)
 
     def _room(self) -> bool:
@@ -1481,8 +1699,8 @@ class SideViewer:
         msg = self.open_row(row, focus=False)
         if msg is None and row.kind == "codex":
             return f"{row.name}: {codex_jump_hint(row)}, it can't be held in a column"
-        if msg is None and row.kind == "agy":
-            return f"{row.name}: {agy_jump_hint(row)}, it can't be held in a column"
+        if msg is None and row.kind in TAB_CLIS:
+            return f"{row.name}: {cli_jump_hint(row)}, it can't be held in a column"
         if msg is None:
             return f"{row.name}: cmux doesn't know which tab it runs in, so it can't be moved into a column"
         slot = self.slot_of(row.key)
@@ -1550,6 +1768,7 @@ class Board(App[None]):
         Binding("C", "new_in_folder", "new in folder"),
         Binding("X", "new_codex", "new codex", show=False),
         Binding("A", "new_agy", "new agy", show=False),
+        Binding("P", "new_pi", "new pi", show=False),
         Binding("a", "archive", "archive"),
         Binding("f", "pin", "pin/unpin"),
         Binding("z", "undo_archive", "undo archive", show=False),
@@ -1780,6 +1999,8 @@ class Board(App[None]):
             name.append("   codex" + (" cli" if r.extra.get("via") == "cli" else ""), style=CODEX_TAG)
         elif r.kind == "agy":
             name.append("   agy", style=AGY_TAG)
+        elif r.kind == "pi":
+            name.append("   pi", style=PI_TAG)
         slot = self.side.slot_of(r.key) if self.side.available else None
         if slot is not None:
             name.append("   ◨ held" if slot.get("held") else "   ◨ open", style=f"bold {ACCENT}" if slot.get("held") else FAINT)
@@ -1998,10 +2219,11 @@ class Board(App[None]):
             facts.add_row("session", f"Codex {'app thread' if app else 'terminal session'} {r.id}")
             facts.add_row("process", "in the Codex app · Enter opens it there" if app else
                           "mid-turn in its own terminal" if r.state == "working" else "between turns · Enter resumes it")
-        elif r.kind == "agy":
-            facts.add_row("session", f"Antigravity chat {r.id}")
-            facts.add_row("process", f"running · pid {r.pid}" + (" · Enter brings its tab here" if agy_tab(r)[0] else "")
-                          if r.pid else "not running · Enter resumes it (agy --conversation)")
+        elif r.kind in TAB_CLIS:
+            facts.add_row("session", f"{CLI_NAMES[r.kind]} {r.id}")
+            facts.add_row("process", f"running · pid {r.pid}" + (" · Enter brings its tab here" if cli_tab(r)[0] else "")
+                          if r.pid else "not running · Enter resumes it ("
+                          + ("pi --session" if r.kind == "pi" else "agy --conversation") + ")")
         else:
             facts.add_row("session", f"background job {r.id}" if r.kind == "bg" else "interactive tab")
             facts.add_row("process", f"running · pid {r.pid}" if r.pid else "not running · Enter resumes it")
@@ -2035,8 +2257,8 @@ class Board(App[None]):
             hint.append("peek", style=DIM)
         elif r.kind == "codex":
             hint.append(codex_jump_hint(r), style=DIM)
-        elif r.kind == "agy":
-            hint.append(agy_jump_hint(r), style=DIM)
+        elif r.kind in TAB_CLIS:
+            hint.append(cli_jump_hint(r), style=DIM)
         else:
             hint.append("jump to its tab" if Path(CMUX).exists() else f"claude attach {r.id}", style=DIM)
         if r.kind == "bg" and r.state in ARCHIVABLE:
@@ -2088,8 +2310,8 @@ class Board(App[None]):
     def opens_on_side(self, r: Row) -> bool:
         if r.kind == "codex":
             return self.side.available and codex_resumable(r)
-        if r.kind == "agy":
-            return self.side.available and (not r.pid or bool(agy_tab(r)[0]))
+        if r.kind in TAB_CLIS:
+            return self.side.available and (not r.pid or bool(cli_tab(r)[0]))
         return self.side.available and (r.kind == "bg" and bool(r.id) or r.kind == "tab" and bool(r.pid))
 
     @work(thread=True, exclusive=True, group="jump")
@@ -2119,8 +2341,9 @@ class Board(App[None]):
         if r.kind == "codex":
             self.notify(f"{r.name} is a Codex thread: archive it in Codex  ·  h hides it here", severity="warning", timeout=4)
             return
-        if r.kind == "agy":
-            self.notify(f"{r.name} is an Antigravity chat: agy keeps it  ·  h hides it here", severity="warning", timeout=4)
+        if r.kind in TAB_CLIS:
+            self.notify(f"{r.name} is a{'n' if r.kind == 'agy' else ''} {CLI_NAMES[r.kind]}: {r.kind} keeps it  ·  h hides it here",
+                        severity="warning", timeout=4)
             return
         if r.kind != "bg" or not r.id:
             self.notify(f"{r.name} is an interactive tab: close its tab to end it", severity="warning", timeout=4)
@@ -2237,8 +2460,9 @@ class Board(App[None]):
         if r.kind == "codex":
             self.notify(f"{r.name} is a Codex thread: Codex keeps it, closing a tab doesn't lose it", timeout=3)
             return
-        if r.kind == "agy":
-            self.notify(f"{r.name} is an Antigravity chat: agy keeps it, ⏎ resumes it after its tab closes", timeout=3)
+        if r.kind in TAB_CLIS:
+            self.notify(f"{r.name} is a{'n' if r.kind == 'agy' else ''} {CLI_NAMES[r.kind]}: {r.kind} keeps it, "
+                        "⏎ resumes it after its tab closes", timeout=3)
             return
         if r.kind != "tab":
             self.notify(f"{r.name} is already a background session on the board", timeout=3)
@@ -2418,6 +2642,7 @@ class Board(App[None]):
             "c new session here (opens beside the board)   C new session in any folder (creates it)\n"
             "X new Codex session here   codex rows: ⏎ opens an app thread in the Codex app\n"
             "A new Antigravity (agy) session here   agy rows: ⏎ brings its tab here, or resumes it\n"
+            "P new Pi session here   pi rows: ⏎ brings its tab here, or resumes it\n"
             "a archive · z undo   f pin · unpin\n"
             "h hide · u unhide\n"
             "g by folder / by status   ] next folder · [ previous   i info panel   / filter\n"
@@ -2495,6 +2720,34 @@ class Board(App[None]):
         elif Path(CMUX).exists():
             made = _cmux("new-workspace", "--name", label, "--cwd", cwd, "--command", "agy", "--focus", "true")
             msg = "agy opened in a new tab" if made.returncode == 0 else f"cmux: {made.stderr.strip()[:100]} · run: {command}"
+        else:
+            msg = f"run: {command}"
+        self.call_from_thread(self.notify, msg + "  ·  it joins the board after its first prompt", timeout=5)
+
+    def action_new_pi(self) -> None:
+        """Start a terminal Pi session in the selected session's folder, beside the board. It
+        joins the board (tagged pi) once its first prompt is sent."""
+        r = self.current()
+        if r is None or not r.cwd:
+            self.notify("Pick a session first: the Pi session starts in its folder", timeout=3)
+            return
+        if DEMO:
+            self.notify(f"demo mode · this would start Pi in {short_folder(r.cwd)}", timeout=3)
+            return
+        self.run_new_pi(r.cwd)
+
+    @work(thread=True, group="new")
+    def run_new_pi(self, cwd: str) -> None:
+        command = f"cd {shlex.quote(cwd)} && pi"
+        label = f"pi in {short_folder(cwd)}"
+        if self.side.available:
+            msg = self.side.show_command(command, f"pi-new:{time.time()}", label, focus=True, keep=True)
+            if "opened" not in msg:   # no pane beside the board: a tab of its own
+                made = _cmux("new-workspace", "--name", label, "--cwd", cwd, "--command", "pi", "--focus", "true")
+                msg = "Pi opened in a new tab" if made.returncode == 0 else f"{msg} · run: {command}"
+        elif Path(CMUX).exists():
+            made = _cmux("new-workspace", "--name", label, "--cwd", cwd, "--command", "pi", "--focus", "true")
+            msg = "Pi opened in a new tab" if made.returncode == 0 else f"cmux: {made.stderr.strip()[:100]} · run: {command}"
         else:
             msg = f"run: {command}"
         self.call_from_thread(self.notify, msg + "  ·  it joins the board after its first prompt", timeout=5)
