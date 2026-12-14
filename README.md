@@ -56,6 +56,7 @@ Keys on the full-screen board:
 | `o` | open every Focus session beside the board at once |
 | `4` | two session columns, or a 2x2 grid of four (remembered) |
 | `h` / `u` | hide a session until its state changes / unhide all |
+| `↑` `↓` | move; past the last (or first) row shown in a folder, the folder rolls by one to bring the next session in |
 | `p` | show parked sessions (remembered; when off, each folder says how many are hidden) |
 | `d` | show every finished session, not just the latest 8 (remembered) |
 | `n` | alerts on/off |
@@ -155,6 +156,12 @@ board, in folder and status view alike, with its folder named on the row, and ke
 and timer there. Pins are kept by session id in `~/.claude/agents-board/pins.json`, so they survive
 restarts and resumes, and a pinned session stays listed even once it is finished or parked. `f` again
 unpins it; archiving it drops the pin.
+
+**Five at a time.** Each folder (and, in status view, each status group) lists at most five sessions,
+most urgent first, with a quiet `1–5 of 20   ↓ 15 more` line under them. Arrowing down past the fifth
+rolls the folder: the top one slides out and the next comes in, so the list never grows. The row under
+the cursor always stays in view, even when a refresh reorders the folder. ★ Pinned and Focus are never
+cut. Set `"window": N` in `~/.claude/agents-board/prefs.json` for a different size.
 
 **Pinned in a folder.** `F` pins the selected session to the top of its own folder instead of the
 whole board: in folder view (`g`) each folder lists its pinned sessions first under a `★ pinned here`

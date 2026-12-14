@@ -57,6 +57,7 @@ PI_SESSIONS = Path(os.environ.get("PI_CODING_AGENT_SESSION_DIR") or PI / "sessio
 STUCK_MS = 15 * 60_000
 PARK_MS = 2 * 86_400_000
 DONE_SHOWN = 8
+WINDOW = 5   # sessions shown at once in a folder (or status group); arrowing past the last rolls the rest in
 SELFTEST = "--selftest" in sys.argv[1:]
 DEMO = "--demo" in sys.argv[1:] or SELFTEST
 SELF = Path(__file__).resolve()
@@ -1816,6 +1817,19 @@ class SideViewer:
 
 
 # ── app ────────────────────────────────────────────────────────────────────
+class BoardList(OptionList):
+    """The session list. Each folder shows WINDOW sessions at a time: the cursor moving past the
+    last one (or above the first) rolls the folder by one instead of leaving it."""
+
+    def action_cursor_down(self) -> None:
+        if not self.app.window_step(1):  # type: ignore[attr-defined]
+            super().action_cursor_down()
+
+    def action_cursor_up(self) -> None:
+        if not self.app.window_step(-1):  # type: ignore[attr-defined]
+            super().action_cursor_up()
+
+
 class Board(App[None]):
     TITLE = "agents"
     CSS = f"""
@@ -1907,6 +1921,16 @@ class Board(App[None]):
         self.cursor_key = ""
         self.show_info = bool(_prefs().get("show_info"))
         self.folder_base = ""   # where the folder box opened: relative paths count from here
+        # Rolling windows: each folder (or status group) lists WINDOW sessions at a time.
+        prefs = _prefs()
+        try:
+            self.window = max(2, int(prefs.get("window", WINDOW)))
+        except (TypeError, ValueError):
+            self.window = WINDOW
+        self.win_off: dict[str, int] = {}         # section -> first session shown
+        self.win_keys: dict[str, list[str]] = {}  # section -> every session in it, in order
+        self.win_of: dict[str, str] = {}          # session key -> its section
+        self.win_target = ""                      # the row a roll moves the cursor to
 
     # layout
     def compose(self) -> ComposeResult:
@@ -1915,7 +1939,7 @@ class Board(App[None]):
         yield FolderInput(placeholder="folder for the new session: new ones are created  ·  tab completes  ·  ⏎ start  ·  esc cancel",
                           id="folder", suggester=FolderSuggester(), select_on_focus=False)
         with Horizontal(id="body"):
-            yield OptionList(id="list")
+            yield BoardList(id="list")
             with VerticalScroll(id="side"):
                 yield Static(id="detail")
         yield Footer()
@@ -2137,6 +2161,57 @@ class Board(App[None]):
                 right.append(word, style=SOFT)
         return self._band(left, right)
 
+    def windowed(self, sec: str, members: list[Row], now: float) -> list[Option]:
+        """WINDOW of a section's sessions, starting where the section was rolled to, and always
+        including the row the cursor is on; one quiet line says what is above and below."""
+        keys = [r.key for r in members]
+        self.win_keys[sec] = keys
+        for k in keys:
+            self.win_of[k] = sec
+        n, w = len(members), self.window
+        off = 0
+        if n > w:
+            off = min(max(self.win_off.get(sec, 0), 0), n - w)
+            at = self.win_target or self.cursor_key
+            if at in keys:
+                i = keys.index(at)
+                off = i if i < off else i - w + 1 if i >= off + w else off
+        self.win_off[sec] = off
+        options = []
+        for r in members[off:off + w]:
+            options.append(Option(self.row_prompt(r, now), id=f"row:{r.key}"))
+            self.shown.append(r)
+        if n > w:
+            above, below = off, n - off - w
+            line = Text("   ")
+            line.append(f"{off + 1}–{off + w} of {n}", style=SOFT)
+            if above:
+                line.append(f"   ↑ {above} above", style=FAINT)
+            if below:
+                line.append(f"   ↓ {below} more", style=FAINT)
+            options.append(Option(line, id=f"win:{sec}", disabled=True))
+        return options
+
+    def window_step(self, step: int) -> bool:
+        """The cursor is about to leave its section's window at the edge: roll the window by one
+        and move onto the session it brings in. False when the cursor should just move."""
+        r = self.current()
+        sec = self.win_of.get(r.key, "") if r else ""
+        keys = self.win_keys.get(sec) or []
+        if not r or r.key not in keys:
+            return False
+        j = keys.index(r.key) + step
+        off = self.win_off.get(sec, 0)
+        if j < 0 or j >= len(keys) or off <= j < off + self.window:
+            return False
+        self.win_off[sec] = off + step
+        self.win_target = keys[j]
+        try:
+            self.render_list()
+        finally:
+            self.win_target = ""
+        return True
+
     def folder_options(self, rows: list[Row], now: float, before: list[Option] | None = None) -> list[Option]:
         """Sessions grouped by folder: folders that need you first, then the most recently active."""
         # Parked sessions are hidden unless p, but never silently: a folder that is on the board
@@ -2173,9 +2248,7 @@ class Board(App[None]):
             done = [r for r in rest if r.group in ("done", "parked")]
             active = [r for r in rest if r.group not in ("done", "parked")]
             limit = len(done) if self.show_done else 3
-            for r in active + done[:limit]:
-                options.append(Option(self.row_prompt(r, now), id=f"row:{r.key}"))
-                self.shown.append(r)
+            options += self.windowed(f"f:{cwd}", active + done[:limit], now)
             if len(done) > limit:
                 options.append(Option(Text(f"   + {len(done) - limit} more done  ·  d shows all", style=FAINT), id=f"more:{cwd}", disabled=True))
             if hidden_parked:
@@ -2193,8 +2266,11 @@ class Board(App[None]):
         now = time.time() * 1000
         rows = self.visible()
         keep = ol.highlighted_option.id if ol.highlighted_option is not None else None
+        if self.win_target:
+            keep = f"row:{self.win_target}"
         options: list[Option] = []
         self.shown = []
+        self.win_keys, self.win_of = {}, {}
         self._pins = self.pins()
         self._folder_pins = self.folder_pins()
         self._focus = set(_marks(FOCUS))
@@ -2224,9 +2300,7 @@ class Board(App[None]):
             if not members:
                 options.append(Option(Text("   nothing is waiting on you", style=f"italic {DIM}"), id="empty:needs", disabled=True))
             limit = len(members) if (g != "done" or self.show_done) else DONE_SHOWN
-            for r in members[:limit]:
-                options.append(Option(self.row_prompt(r, now), id=f"row:{r.key}"))
-                self.shown.append(r)
+            options += self.windowed(f"g:{g}", members[:limit], now)
             if len(members) > limit:
                 options.append(Option(Text(f"   + {len(members) - limit} more  ·  d shows all", style=FAINT), id=f"more:{g}", disabled=True))
         n_parked = 0 if (self.by_folder or self.show_parked) else sum(1 for r in rows if r.group == "parked")
@@ -2769,6 +2843,7 @@ class Board(App[None]):
             "a archive · z undo   f pin · unpin   F pin to the top of its folder\n"
             "h hide · u unhide\n"
             "g by folder / by status   ] next folder · [ previous   i info panel   / filter\n"
+            "↑↓ past a folder's last row rolls in the next (5 shown at a time)\n"
             "p parked   d all done   n alerts   r refresh   q quit",
             title="keys", timeout=12,
         )
@@ -3073,6 +3148,28 @@ async def _selftest() -> None:
         assert ol.highlighted == firsts[-1], "[ on the first folder did not wrap to the last"
         await pilot.press("right_square_bracket")
         assert ol.highlighted == firsts[0], "] on the last folder did not wrap to the first"
+
+        # Rolling window: a folder lists `window` sessions; arrowing past the edge rolls it by one.
+        app.window = 3
+        app.render_list()
+        await pilot.pause(0.1)
+        sec, keys = next((k, v) for k, v in app.win_keys.items() if k.startswith("f:") and len(v) > 3)
+        ids = lambda: [o.id for o in ol._options]   # noqa: E731
+        assert f"win:{sec}" in ids() and f"row:{keys[3]}" not in ids(), "window did not hide the overflow"
+        ol.highlighted = ids().index(f"row:{keys[2]}")
+        await pilot.pause(0.05)
+        await pilot.press("down")
+        assert app.current() and app.current().key == keys[3], "down at the window's edge did not roll in the next session"
+        assert app.win_off[sec] == 1 and f"row:{keys[0]}" not in ids(), "window did not roll"
+        await pilot.press("up")
+        assert app.current().key == keys[2] and app.win_off[sec] == 1, "up inside the window rolled it"
+        await pilot.press("up", "up")
+        assert app.current().key == keys[0] and app.win_off[sec] == 0, "up at the top did not roll back"
+        app.cursor_key, app.win_off[sec] = keys[-1], 0     # the cursor's row is always inside the window
+        app.render_list()
+        assert f"row:{keys[-1]}" in ids(), "cursor row fell outside its window after a refresh"
+        app.tick()
+        app.window = WINDOW
 
 
 if __name__ == "__main__":
