@@ -474,7 +474,7 @@ def codex_rows(now: float) -> list[Row]:
     root = CODEX / "sessions"
     if not root.is_dir():
         return []
-    keep = {k.removeprefix("codex:") for k in (*_marks("pins"), *_marks(FOCUS))}
+    keep = {k.removeprefix("codex:") for k in (*_marks("pins"), *_marks(FOLDER_PINS), *_marks(FOCUS))}
     names = None
     rows = []
     for path in root.glob("*/*/*/rollout-*.jsonl"):
@@ -648,7 +648,7 @@ def agy_rows(now: float) -> list[Row]:
             "AND parent_conversation_id = '' AND nesting_depth = 0 AND killed = 0")]
     finally:
         con.close()
-    keep = {k.removeprefix("agy:") for k in (*_marks("pins"), *_marks(FOCUS))}
+    keep = {k.removeprefix("agy:") for k in (*_marks("pins"), *_marks(FOLDER_PINS), *_marks(FOCUS))}
     live = agy_live()
     tabs = _read_json(HOME / ".cmuxterm" / "antigravity-hook-sessions.json").get("sessions") or {}
     rows = []
@@ -866,7 +866,7 @@ def classify_pi(c: dict[str, Any], rec: dict[str, Any], now: float) -> Row:
 def pi_rows(now: float) -> list[Row]:
     if not PI_SESSIONS.is_dir():
         return []
-    keep = {k.removeprefix("pi:") for k in (*_marks("pins"), *_marks(FOCUS))}
+    keep = {k.removeprefix("pi:") for k in (*_marks("pins"), *_marks(FOLDER_PINS), *_marks(FOCUS))}
     live = pi_live()
     rows = []
     for path in PI_SESSIONS.glob("*/*.jsonl"):
@@ -1056,6 +1056,28 @@ def _marks(name: str) -> dict[str, float]:
 def _save_marks(name: str, marks: dict[str, float]) -> None:
     STATE.mkdir(parents=True, exist_ok=True)
     (STATE / f"{name}.json").write_text(json.dumps(marks))
+
+
+FOLDER_PINS = "folder-pins"   # sessions pinned to the top of their own folder (F)
+PIN_KINDS = ("pins", FOLDER_PINS)
+
+
+def _drop_pins(sid: str) -> list[str]:
+    """Unpin a session everywhere (it was archived); say which pins it had, so undo can put them back."""
+    had = []
+    for kind in PIN_KINDS:
+        marks = _marks(kind)
+        if marks.pop(sid, None) is not None:
+            _save_marks(kind, marks)
+            had.append(kind)
+    return had
+
+
+def _restore_pins(sid: str, kinds: list[str]) -> None:
+    for kind in kinds:
+        marks = _marks(kind)
+        marks[sid] = time.time()
+        _save_marks(kind, marks)
 
 
 def _adopt_shared_focus() -> None:
@@ -1380,6 +1402,33 @@ class SideViewer:
         except Exception:
             return []
 
+    def _pane_tabs(self, pane: str) -> list[dict[str, Any]]:
+        """The tabs of one pane: {id, ref, title, selected}."""
+        out = _cmux("--json", "list-pane-surfaces", "--workspace", self.workspace, "--pane", pane)
+        if out.returncode != 0:
+            return []
+        try:
+            return list(json.loads(out.stdout).get("surfaces") or [])
+        except Exception:
+            return []
+
+    def _clear_pane(self, pane: str, keep: set[str]) -> None:
+        """A column shows one session: send every other tab in its pane away. A `claude attach`
+        view is closed (that only detaches); anything else goes to a workspace of its own."""
+        try:
+            views = attach_views()
+        except Exception:
+            views = {}
+        for t in self._pane_tabs(pane):
+            ref, sid = _s(t.get("ref")), _s(t.get("id"))
+            if not ref or ref in keep or sid in keep or ref == self.board_surface or sid == self.board_surface:
+                continue
+            if sid.upper() in views:
+                _cmux("close-surface", "--surface", ref, "--workspace", self.workspace, "--force")
+            else:
+                _cmux("move-tab-to-new-workspace", "--surface", ref, "--workspace", self.workspace,
+                      "--title", _s(t.get("title")) or "tab", "--focus", "false")
+
     def _pane_of(self, surface: str, tries: int = 1) -> str:
         """The pane holding `surface`. Right after a split cmux may not list it yet: retry."""
         for attempt in range(tries):
@@ -1440,6 +1489,22 @@ class SideViewer:
                                      "key": session, "used": 0})
                         taken.add(_s(p.get("ref")))
                         break
+        # Any other pane beside the board is a column too: an interactive chat, an agy chat or
+        # a shell opened there by hand. Replacing it moves its tab to a workspace of its own,
+        # never closes it (that would end what runs in it). Attach views go first (used 0),
+        # these next (used 1), and anything the board opened itself after that.
+        for p in others:
+            pref = _s(p.get("ref"))
+            if pref in taken or len(kept) >= self.max_slots:
+                continue
+            tabs = self._pane_tabs(pref)
+            tab = next((t for t in tabs if t.get("selected")), tabs[0] if tabs else None)
+            if not tab:
+                continue
+            kept.append({"pane": pref, "surface": _s(tab.get("ref")), "surface_id": _s(tab.get("id")),
+                         "key": f"tab:{_s(tab.get('id'))}", "used": 1, "kind": "moved", "home": "",
+                         "label": _s(tab.get("title")) or "tab", "adopted": True})
+            taken.add(pref)
         xy ={_s(p.get("ref")): ((p.get("pixel_frame") or {}).get("x", 0), (p.get("pixel_frame") or {}).get("y", 0))
               for p in panes}
         self.slots = sorted(kept, key=lambda sl: xy.get(sl["pane"], (0, 0)))   # by column, then top to bottom
@@ -1549,6 +1614,7 @@ class SideViewer:
             slot.update(pane=old["pane"], surface=made.stdout.split()[1] if len(made.stdout.split()) > 1 else "",
                         key=key, used=now, **extra)
             self._evict(old)
+            self._clear_pane(old["pane"], {slot["surface"], old.get("surface", ""), old.get("surface_id", "")})
         if focus and slot.get("surface"):
             _cmux("focus-panel", "--panel", slot["surface"], "--workspace", self.workspace)
         self._save()
@@ -1561,8 +1627,10 @@ class SideViewer:
         if not surface:
             return
         if slot.get("kind") == "moved":
-            back = _cmux("move-surface", "--surface", surface, "--workspace", slot.get("home", ""), "--focus", "false")
-            if back.returncode != 0:
+            # Home is its own workspace; a tab born beside the board (home "") gets a new one.
+            home = slot.get("home", "")
+            back = _cmux("move-surface", "--surface", surface, "--workspace", home, "--focus", "false") if home else None
+            if back is None or back.returncode != 0:
                 _cmux("move-tab-to-new-workspace", "--surface", surface, "--workspace", self.workspace,
                       "--title", slot.get("label", "claude"), "--focus", "false")
         else:
@@ -1593,6 +1661,20 @@ class SideViewer:
             return f"{row.name} is already open"
         if home == self.workspace:
             home = ""  # it already lives in the board's workspace: send it to a tab of its own later
+        # Already in a column's pane (an adopted tab, or one opened beside a column): that column
+        # now shows it. Moving it into a column would move it onto itself and then send it away.
+        where = self._pane_of(tab)
+        mine = next((sl for sl in self.slots if where and sl.get("pane") == where), None)
+        if mine is not None:
+            if tab.upper() not in (_s(mine.get("surface")).upper(), _s(mine.get("surface_id")).upper()):
+                mine.pop("surface_id", None)
+                mine.update(surface=tab, kind="moved", home=home)
+            mine.update(key=row.key, used=now, label=row.name)
+            mine.pop("adopted", None)
+            if focus:
+                _cmux("focus-panel", "--panel", tab, "--workspace", self.workspace)
+            self._save()
+            return f"{row.name} is already open"
         flag = "true" if focus else "false"
         if self._room():
             direction, parent = self._next_split()
@@ -1620,6 +1702,7 @@ class SideViewer:
             slot.clear()
             slot.update(pane=old["pane"], surface=tab, key=row.key, used=now, kind="moved", home=home, label=row.name)
             self._evict(old)
+            self._clear_pane(old["pane"], {tab, old.get("surface", ""), old.get("surface_id", "")})
         if focus:
             _cmux("focus-panel", "--panel", tab, "--workspace", self.workspace)
         self._save()
@@ -1771,6 +1854,7 @@ class Board(App[None]):
         Binding("P", "new_pi", "new pi", show=False),
         Binding("a", "archive", "archive"),
         Binding("f", "pin", "pin/unpin"),
+        Binding("F", "folder_pin", "pin in folder", show=False),
         Binding("z", "undo_archive", "undo archive", show=False),
         Binding("l", "hold", "hold column", show=False),
         Binding("k", "keep", "keep interactive", show=False),
@@ -1812,12 +1896,13 @@ class Board(App[None]):
         self.side = SideViewer()
         self.restart = False
         # Archives wait UNDO_SECONDS before they happen, so z can take one back untouched.
-        self.pending_archive: dict[str, tuple[Row, Any, bool]] = {}   # key -> (row, timer, was pinned)
-        self.archived: list[tuple[str, bool]] = []                    # (session id, was pinned), newest last
+        self.pending_archive: dict[str, tuple[Row, Any, list[str]]] = {}   # key -> (row, timer, pins it had)
+        self.archived: list[tuple[str, list[str]]] = []                    # (session id, pins it had), newest last
         self.testing = False
         self.rejected_mtime = 0.0
         self.by_folder = bool(_prefs().get("by_folder"))
         self._pins: set[str] = set()
+        self._folder_pins: set[str] = set()
         self._focus: set[str] = set()
         self.cursor_key = ""
         self.show_info = bool(_prefs().get("show_info"))
@@ -1961,6 +2046,17 @@ class Board(App[None]):
     def is_pinned(self, r: Row) -> bool:
         return (r.session_id or r.key) in self._pins
 
+    # folder pins: sessions kept at the top of their own folder (F), apart from the global Pinned
+    def folder_pins(self) -> set[str]:
+        return set(_marks(FOLDER_PINS))
+
+    def is_folder_pinned(self, r: Row) -> bool:
+        return (r.session_id or r.key) in self._folder_pins
+
+    def pins_of(self, r: Row) -> list[str]:
+        sid = r.session_id or r.key
+        return [k for k, s in (("pins", self._pins), (FOLDER_PINS, self._folder_pins)) if sid in s]
+
     # focus: the few sessions being worked on right now, in a section above Pinned
     def is_focus(self, r: Row) -> bool:
         return (r.session_id or r.key) in self._focus
@@ -1991,6 +2087,8 @@ class Board(App[None]):
         grid.add_column(width=9, justify="right", no_wrap=True)
         grid.add_column(width=4, justify="right", no_wrap=True)
         name = Text(r.name, style=TEXT)
+        if self.is_folder_pinned(r) and not self.is_pinned(r):
+            name = Text("★ ", style=ACCENT) + name
         if show_folder:
             name.append(f"   {short_folder(r.cwd)}", style=FAINT)
         if r.kind == "tab":
@@ -2047,7 +2145,10 @@ class Board(App[None]):
         for r in rows:
             if r.group == "parked":
                 parked.setdefault(r.cwd, []).append(r)
-        rows = [r for r in rows if r.group != "parked" or self.show_parked]
+        # Pinned in their folder: always listed, parked or not, so their folder is on the board.
+        rows = [r for r in rows if r.group != "parked" or self.show_parked or self.is_folder_pinned(r)]
+        for cwd in parked:
+            parked[cwd] = [r for r in parked[cwd] if not self.is_folder_pinned(r)]
         folders: dict[str, list[Row]] = {}
         for r in rows:
             folders.setdefault(r.cwd, []).append(r)
@@ -2061,8 +2162,16 @@ class Board(App[None]):
         for cwd, members in sorted(folders.items(), key=urgency_key):
             hidden_parked = [] if self.show_parked else parked.get(cwd, [])
             options.append(Option(Padding(self.folder_header_prompt(cwd, members + hidden_parked), (self._gap((before or []) + options), 0, 0, 0)), id=f"hdr:{cwd}", disabled=True))
-            done = [r for r in members if r.group in ("done", "parked")]
-            active = [r for r in members if r.group not in ("done", "parked")]
+            pinned = [r for r in members if self.is_folder_pinned(r)]
+            if pinned:
+                options.append(Option(Text(f"  ★ pinned here  {len(pinned)}", style=ACCENT), id=f"fpin:{cwd}", disabled=True))
+                for r in pinned:
+                    options.append(Option(self.row_prompt(r, now), id=f"row:{r.key}"))
+                    self.shown.append(r)
+                options.append(Option(Rule(style=LINE, characters="┄"), id=f"fpinrule:{cwd}", disabled=True))
+            rest = [r for r in members if not self.is_folder_pinned(r)]
+            done = [r for r in rest if r.group in ("done", "parked")]
+            active = [r for r in rest if r.group not in ("done", "parked")]
             limit = len(done) if self.show_done else 3
             for r in active + done[:limit]:
                 options.append(Option(self.row_prompt(r, now), id=f"row:{r.key}"))
@@ -2087,6 +2196,7 @@ class Board(App[None]):
         options: list[Option] = []
         self.shown = []
         self._pins = self.pins()
+        self._folder_pins = self.folder_pins()
         self._focus = set(_marks(FOCUS))
         focus = [r for r in rows if self.is_focus(r)]
         self.sync_side([r for r in self.rows if self.is_focus(r)])   # all of Focus, not just what a filter shows
@@ -2353,7 +2463,7 @@ class Board(App[None]):
             return
         # Gone from the list now; archived for real in a few seconds unless z takes it back.
         timer = self.set_timer(UNDO_SECONDS, lambda key=r.key: self.commit_archive(key))
-        self.pending_archive[r.key] = (r, timer, self.is_pinned(r))
+        self.pending_archive[r.key] = (r, timer, self.pins_of(r))
         self.notify(f"Archived {r.name}  ·  z to undo", timeout=UNDO_SECONDS)
         self.render_list()
 
@@ -2363,16 +2473,14 @@ class Board(App[None]):
             self.run_archive(item[0], item[2])
 
     @work(thread=True, group="archive")
-    def run_archive(self, r: Row, was_pinned: bool) -> None:
+    def run_archive(self, r: Row, had_pins: list[str]) -> None:
         ok, msg = archive_session(r)
 
         def settle() -> None:
             self.pending_archive.pop(r.key, None)
             if ok:
-                pins = _marks("pins")
-                if pins.pop(r.session_id or r.key, None) is not None:
-                    _save_marks("pins", pins)
-                self.archived.append((r.session_id, was_pinned))
+                _drop_pins(r.session_id or r.key)
+                self.archived.append((r.session_id, had_pins))
                 self.rows = [x for x in self.rows if x.key != r.key]
             else:
                 self.notify(msg, severity="warning", timeout=6)
@@ -2512,28 +2620,24 @@ class Board(App[None]):
         if not self.archived:
             self.notify("Nothing archived from this board to undo", timeout=3)
             return
-        sid, was_pinned = self.archived.pop()
-        self.run_restore(sid, was_pinned)
+        sid, had_pins = self.archived.pop()
+        self.run_restore(sid, had_pins)
 
     @work(thread=True, group="archive")
-    def run_restore(self, session_id: str, was_pinned: bool) -> None:
+    def run_restore(self, session_id: str, had_pins: list[str]) -> None:
         ok, msg = restore_session(session_id)
-        if ok and was_pinned:
-            pins = _marks("pins")
-            pins[session_id] = time.time()
-            _save_marks("pins", pins)
+        if ok:
+            _restore_pins(session_id, had_pins)
         self.call_from_thread(self.notify, msg, severity="information" if ok else "warning", timeout=6)
         self.call_from_thread(self.load)
 
     def finish_pending_archives(self) -> None:
         """Closing or updating the board: carry out the archives still waiting."""
-        for r, timer, was_pinned in list(self.pending_archive.values()):
+        for r, timer, _ in list(self.pending_archive.values()):
             timer.stop()
             ok, _ = archive_session(r)
             if ok:
-                pins = _marks("pins")
-                if pins.pop(r.session_id or r.key, None) is not None:
-                    _save_marks("pins", pins)
+                _drop_pins(r.session_id or r.key)
         self.pending_archive.clear()
 
     def action_hide(self) -> None:
@@ -2634,6 +2738,25 @@ class Board(App[None]):
         self.notify(msg, timeout=3)
         self.render_list()
 
+    def action_folder_pin(self) -> None:
+        r = self.current()
+        if r is None:
+            return
+        pins = _marks(FOLDER_PINS)
+        sid = r.session_id or r.key
+        where = short_folder(r.cwd).rpartition("/")[2] or "its folder"
+        if sid in pins:
+            pins.pop(sid)
+            msg = f"Unpinned {r.name} from {where}"
+        else:
+            pins[sid] = time.time()
+            msg = f"Pinned {r.name} to the top of {where}  ·  F again unpins"
+            if self.is_pinned(r):
+                msg += "  ·  it shows in ★ Pinned until f unpins it there"
+        _save_marks(FOLDER_PINS, pins)
+        self.notify(msg, timeout=3)
+        self.render_list()
+
     def action_keys(self) -> None:
         self.notify(
             "⏎ open beside the board   space peek   l hold / release a pane   x close sessions\n"
@@ -2643,7 +2766,7 @@ class Board(App[None]):
             "X new Codex session here   codex rows: ⏎ opens an app thread in the Codex app\n"
             "A new Antigravity (agy) session here   agy rows: ⏎ brings its tab here, or resumes it\n"
             "P new Pi session here   pi rows: ⏎ brings its tab here, or resumes it\n"
-            "a archive · z undo   f pin · unpin\n"
+            "a archive · z undo   f pin · unpin   F pin to the top of its folder\n"
             "h hide · u unhide\n"
             "g by folder / by status   ] next folder · [ previous   i info panel   / filter\n"
             "p parked   d all done   n alerts   r refresh   q quit",
@@ -2884,6 +3007,20 @@ async def _selftest() -> None:
         ids = [o.id for o in app.query_one("#list", OptionList)._options]
         assert not any((i or "").startswith("parked:") for i in ids), "parked note shown while parked are listed"
         app.show_parked = False
+
+        # F: a folder pin heads its own folder and stays listed while parked is hidden.
+        third = next((r for r in app.rows if r.group == "parked"), app.rows[-1])
+        app.folder_pins = lambda: {third.session_id or third.key}  # type: ignore[method-assign]
+        app.by_folder = True
+        app.render_list()
+        opts = app.query_one("#list", OptionList)._options
+        ids = [o.id for o in opts]
+        at = ids.index(f"row:{third.key}")
+        assert ids[at - 1] == f"fpin:{third.cwd}" and ids[at - 2] == f"hdr:{third.cwd}", "folder pin not at the top of its folder"
+        assert ids[at + 1] == f"fpinrule:{third.cwd}", "no divider under the folder pins"
+        app.by_folder = False
+        app.render_list()
+        app.folder_pins = lambda: set()  # type: ignore[method-assign]
 
         # The folder box (C): opens pre-filled, tab completes a folder, ⏎ hands over the path, esc closes.
         import tempfile

@@ -51,6 +51,7 @@ Keys on the full-screen board:
 | `/` | filter by name, folder or question; `esc` clears |
 | `a` / `z` | archive the selected session / undo the last archive (see below) |
 | `f` | pin / unpin: keep a session in the Pinned section at the top |
+| `F` | pin / unpin in its folder: keep a session at the top of its own folder section |
 | `w` | focus / unfocus (up to 4): the sessions you're working on now, kept on screen together |
 | `o` | open every Focus session beside the board at once |
 | `4` | two session columns, or a 2x2 grid of four (remembered) |
@@ -72,6 +73,15 @@ replacing a column only detaches: the session keeps running. A session marked *a
 has exited) resumes when attached. A pane beside the board that shows a `claude attach` view counts
 as a column even if the board lost track of it (after a cmux restart, or an attach typed by hand), so a
 new session replaces it instead of piling up as an extra tab.
+
+**Everything beside the board is a column.** Any other pane beside the board (an interactive chat or
+an agy chat you started there, a shell you opened by hand) is taken in as a column as well, so a new
+session never piles up as an extra tab. Replacing such a column *moves* its tab to a workspace of its
+own (named after the tab), still running; nothing is ever closed except `claude attach` views, which
+only detach. A column shows one tab: when it is replaced, any other tab opened in its pane is sent
+away the same way. Attach views are replaced first, then adopted tabs, then the least recently used.
+After a cmux or Mac restart, `cmux-claude-keeper` re-attaches each column's session and starts the
+board again in the pane that ran it (cmux itself resumes interactive Claude and agy chats).
 
 Interactive sessions (the ones marked `tab`) open in a column too: their own cmux tab is *moved* into
 the column (a session can't run in two places), and when the column is replaced, released or closed
@@ -145,6 +155,13 @@ board, in folder and status view alike, with its folder named on the row, and ke
 and timer there. Pins are kept by session id in `~/.claude/agents-board/pins.json`, so they survive
 restarts and resumes, and a pinned session stays listed even once it is finished or parked. `f` again
 unpins it; archiving it drops the pin.
+
+**Pinned in a folder.** `F` pins the selected session to the top of its own folder instead of the
+whole board: in folder view (`g`) each folder lists its pinned sessions first under a `★ pinned here`
+line, then a dotted divider, then the rest. Like a board pin it keeps a finished or parked session
+listed (and its folder on the board). In status view the row keeps its place and carries a ★. Folder
+pins live in `~/.claude/agents-board/folder-pins.json`; `F` again unpins; archiving drops it (and `z`
+puts it back). A session pinned both ways shows in ★ Pinned.
 
 **Archive.** `a` archives the selected session: it leaves the board at once, and for 8 seconds `z`
 takes it back untouched (still running, same state). After that it is archived for real: its
