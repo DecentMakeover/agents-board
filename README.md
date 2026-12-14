@@ -47,13 +47,16 @@ Keys on the full-screen board:
 | `C` | start a new session in any folder you type (a new folder is created); tab completes |
 | `X` | start a terminal Codex session in the selected session's folder, beside the board |
 | `A` | start a terminal Antigravity (`agy`) session in the selected session's folder, beside the board |
+| `P` | start a terminal Pi (`pi`) session in the selected session's folder, beside the board |
 | `/` | filter by name, folder or question; `esc` clears |
 | `a` / `z` | archive the selected session / undo the last archive (see below) |
 | `f` | pin / unpin: keep a session in the Pinned section at the top |
+| `F` | pin / unpin in its folder: keep a session at the top of its own folder section |
 | `w` | focus / unfocus (up to 4): the sessions you're working on now, kept on screen together |
 | `o` | open every Focus session beside the board at once |
 | `4` | two session columns, or a 2x2 grid of four (remembered) |
 | `h` / `u` | hide a session until its state changes / unhide all |
+| `↑` `↓` | move; past the last (or first) row shown in a folder, the folder rolls by one to bring the next session in |
 | `p` | show parked sessions (remembered; when off, each folder says how many are hidden) |
 | `d` | show every finished session, not just the latest 8 (remembered) |
 | `n` | alerts on/off |
@@ -71,6 +74,15 @@ replacing a column only detaches: the session keeps running. A session marked *a
 has exited) resumes when attached. A pane beside the board that shows a `claude attach` view counts
 as a column even if the board lost track of it (after a cmux restart, or an attach typed by hand), so a
 new session replaces it instead of piling up as an extra tab.
+
+**Everything beside the board is a column.** Any other pane beside the board (an interactive chat or
+an agy chat you started there, a shell you opened by hand) is taken in as a column as well, so a new
+session never piles up as an extra tab. Replacing such a column *moves* its tab to a workspace of its
+own (named after the tab), still running; nothing is ever closed except `claude attach` views, which
+only detach. A column shows one tab: when it is replaced, any other tab opened in its pane is sent
+away the same way. Attach views are replaced first, then adopted tabs, then the least recently used.
+After a cmux or Mac restart, `cmux-claude-keeper` re-attaches each column's session and starts the
+board again in the pane that ran it (cmux itself resumes interactive Claude and agy chats).
 
 Interactive sessions (the ones marked `tab`) open in a column too: their own cmux tab is *moved* into
 the column (a session can't run in two places), and when the column is replaced, released or closed
@@ -99,6 +111,15 @@ the chat from agy's store. A running chat is never resumed a second time: two wr
 would clash. Replacing or closing a column that runs agy sends its tab to a workspace of its own and
 never closes it, because closing it would end the process. Subagent chats and the Antigravity editor's
 chats are left out. Archive and keep are Claude-only.
+
+**Pi sessions.** Pi coding agent (`pi`) sessions are on the full-screen board too, tagged `pi`, and
+behave like agy chats. The board only reads them: Pi keeps each session whole in its own file. A
+session whose `pi` is running shows as *working*, *stuck*, *idle* at its prompt, or *needs you* when
+its last turn failed. One whose process has exited is *done* with its last reply as the note, and
+*parked* after 2 days. `⏎` on a running session moves its cmux tab into a column. `⏎` on an exited one
+resumes it in a column with Pi's own `pi --session <file>`. Pi has no approval prompts, so a Pi
+session never waits on one. Which `pi` process runs a session comes from cmux's own record, so a
+`pi` started outside cmux shows as not running.
 
 **Interactive sessions.** A session started by typing `claude` in a terminal is *interactive*: it
 lives in that tab and ends when the tab closes, so it leaves the board. Those rows are tagged
@@ -135,6 +156,19 @@ board, in folder and status view alike, with its folder named on the row, and ke
 and timer there. Pins are kept by session id in `~/.claude/agents-board/pins.json`, so they survive
 restarts and resumes, and a pinned session stays listed even once it is finished or parked. `f` again
 unpins it; archiving it drops the pin.
+
+**Five at a time.** Each folder (and, in status view, each status group) lists at most five sessions,
+most urgent first, with a quiet `1–5 of 20   ↓ 15 more` line under them. Arrowing down past the fifth
+rolls the folder: the top one slides out and the next comes in, so the list never grows. The row under
+the cursor always stays in view, even when a refresh reorders the folder. ★ Pinned and Focus are never
+cut. Set `"window": N` in `~/.claude/agents-board/prefs.json` for a different size.
+
+**Pinned in a folder.** `F` pins the selected session to the top of its own folder instead of the
+whole board: in folder view (`g`) each folder lists its pinned sessions first under a `★ pinned here`
+line, then a dotted divider, then the rest. Like a board pin it keeps a finished or parked session
+listed (and its folder on the board). In status view the row keeps its place and carries a ★. Folder
+pins live in `~/.claude/agents-board/folder-pins.json`; `F` again unpins; archiving drops it (and `z`
+puts it back). A session pinned both ways shows in ★ Pinned.
 
 **Archive.** `a` archives the selected session: it leaves the board at once, and for 8 seconds `z`
 takes it back untouched (still running, same state). After that it is archived for real: its
@@ -189,7 +223,9 @@ Every 5 seconds (10 for the pane, and only while it is open) it reads:
   and where their latest turn stands;
 - `~/.gemini/antigravity-cli/conversation_summaries.db` (read-only), `presence/<id>.lock` (via `lsof`: which
   chats an `agy` process is running) and `brain/<id>/.system_generated/logs/transcript_full.jsonl`:
-  Antigravity chats, plus `~/.cmuxterm/antigravity-hook-sessions.json` for the cmux tab each runs in.
+  Antigravity chats, plus `~/.cmuxterm/antigravity-hook-sessions.json` for the cmux tab each runs in;
+- `~/.pi/agent/sessions/*/*.jsonl` (the start and the last 512 KB of each) and
+  `~/.cmuxterm/pi-hook-sessions.json`: Pi sessions, which `pi` process runs each, and its cmux tab.
 
 It makes no model calls and sends nothing anywhere. Hidden rows and alert de-duplication are kept
 in `~/.claude/agents-board/`.
